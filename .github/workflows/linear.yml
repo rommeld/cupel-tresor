@@ -1,0 +1,40 @@
+name: Linear bridge
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Read the pinned Cupel revision
+        id: cupel
+        shell: bash
+        run: |
+          revision=$(cat linear/cupel-revision)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: rommeld/cupel
+          ref: ${{ steps.cupel.outputs.revision }}
+          path: cupel-source
+          persist-credentials: false
+      - name: Build the ACP binary
+        working-directory: cupel-source
+        run: cargo build --locked -p cupel-acp
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Run the Linear bridge tests
+        env:
+          CUPEL_LINEAR_TEST_ACP: cupel-source/target/debug/cupel-acp
+        run: python3 -m unittest discover -s linear -p test_linear_agent.py -v
