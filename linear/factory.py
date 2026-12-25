@@ -473,12 +473,30 @@ class Shift:
     def _handoff_scope(self, issue):
         return json.dumps(sorted(set(self.scopes[issue])))
 
-    def _record_handoff_scope(self, issue):
+    def _record_handoff_prompt(self, issue, run, text):
+        context = json.loads(text.rsplit('\n', 1)[-1])
+        requests = json.dumps(sorted({item['run'] for item in context.get('peer_requests', ())}))
+        paths = self._handoff_scope(issue)
+        with self.claims.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM factory_claim WHERE project=? AND issue=? AND run=?',
+                              (self.claims.project, issue, run)).fetchone():
+                raise WorkerError('Lost claim before recording worker context.')
+            db.execute('CREATE TABLE IF NOT EXISTS factory_handoff_scope (run TEXT PRIMARY KEY, paths TEXT NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS factory_handoff_prompt (
+                run TEXT PRIMARY KEY, requests TEXT NOT NULL)''')
+            db.execute('INSERT OR IGNORE INTO factory_handoff_scope VALUES (?,?)', (run, paths))
+            db.execute('INSERT OR IGNORE INTO factory_handoff_prompt VALUES (?,?)', (run, requests))
+            original = db.execute('SELECT requests FROM factory_handoff_prompt WHERE run=?', (run,)).fetchone()
+            if original['requests'] != requests:
+                raise WorkerError('Worker request context changed for this run.')
+
+    def _saw_peer_request(self, helper_run, requester_run):
         store = self.claims.store
-        store.save('CREATE TABLE IF NOT EXISTS factory_handoff_scope (run TEXT PRIMARY KEY, paths TEXT NOT NULL)')
-        store.save('''INSERT OR IGNORE INTO factory_handoff_scope(run, paths)
-                      SELECT run, ? FROM factory_claim WHERE project=? AND issue=?''',
-                   self._handoff_scope(issue), self.claims.project, issue)
+        if not store.one("SELECT 1 FROM sqlite_master WHERE name='factory_handoff_prompt' AND type='table'"):
+            return False
+        binding = store.one('SELECT requests FROM factory_handoff_prompt WHERE run=?', helper_run)
+        return binding is not None and requester_run in json.loads(binding['requests'])
 
     def _handoff(self, row, source, outcome, peer=None):
         issue = source['id']
@@ -543,11 +561,7 @@ class Shift:
                 self._handoff(resolved, helper, 'completed')
             except WorkerError:
                 continue
-            # A fresh request cannot retry against evidence already available to that run.
-            newer = self.claims.store.one('''SELECT 1 FROM factory_result AS answer, factory_result AS request
-                WHERE answer.run=? AND request.run=? AND answer.rowid > request.rowid''',
-                resolved['run'], request['run'])
-            if newer:
+            if self._saw_peer_request(resolved['run'], request['run']):
                 return True
         return False
 
@@ -569,8 +583,6 @@ class Shift:
             card = card | {'repair': 'Previous patch did not pass verification. Recheck the requested behavior.'}
         requests = self._peer_requests(cards, issue_id, unsettled)
         data = context_json(card, self.scopes[issue_id], peers, prerequisites, peer_requests=requests)
-        if cards[issue_id]['state'] == 'In Progress':
-            self._record_handoff_scope(issue_id)
         action = 'Make the smallest edit inside paths.' if self.mode == 'patch' else 'Investigate without edits. ' + CONTRACT
         return (f"You are a Cupel worker for {card['identifier']}. {action} "
                 'Keep text short. Avoid comments and new Markdown files. Never share personal data or secrets. '
@@ -611,6 +623,7 @@ class Shift:
                 await progress('Reading the repository.' if self.mode == 'read' else 'Preparing an isolated patch.')
                 if cancelled():
                     raise Stopped
+                self._record_handoff_prompt(issue, run, event['text'])
                 if self.mode == 'read':
                     event['untruncated'] = True
                     answer, extra = await self.runner.run(event, self.repo, revision, None, lambda _: None, cancelled)
