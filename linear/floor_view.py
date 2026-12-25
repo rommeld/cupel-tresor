@@ -174,8 +174,12 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
         hue = HUES[i] if state not in ('offline', 'unknown') else 'muted'
         if h < 11:
             left, right = x + i * w // 6, x + (i + 1) * w // 6
-            screen.put(y + 1, left, badge + name, hue, right - left - 1)
-            screen.put(y + 2, left, status, lamp, right - left - 1)
+            limit = right - left - 1
+            if len(badge + name) > limit and name.startswith('Worker-'):
+                number = name.removeprefix('Worker-')
+                name = 'W-' + number if len(number) + 3 <= limit else number
+            screen.put(y + 1, left, badge + name, hue, limit)
+            screen.put(y + 2, left, status, lamp, limit)
             continue
         tier, bay = divmod(i, 3)
         top, rail = (y + 1, y + h // 2) if not tier else (y + h // 2 + 1, y + h - 1)

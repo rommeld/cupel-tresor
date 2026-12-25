@@ -148,6 +148,13 @@ class FloorViewTest(unittest.TestCase):
         for scene in (local, demo):
             self.assertIn('[#]', scene)
 
+    def test_compact_crew_labels_preserve_worker_numbers(self):
+        rows = [task(i, state='In Progress', worker=f'Worker-{i}') for i in (1, 2, 10)]
+        lines = plain(render(48, 16, rows, 0, False, 0))
+        deck = next(i for i, line in enumerate(lines) if 'LOCAL CREW' in line)
+        self.assertEqual(lines[deck + 1].split()[:3], [':W-1', ':W-2', ':W-10'])
+        self.assertEqual(lines[deck + 2].split()[:3], ['WORK', 'WORK', 'WORK'])
+
     def test_activity_override_survives_filter_without_claiming_visible_work(self):
         rows = [task(1, state='In Progress'), task(2, state='In Progress', worker='Stale'),
                 task(3, waiting=['LOCAL-1'])]
