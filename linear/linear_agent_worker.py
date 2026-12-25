@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -220,14 +221,18 @@ def review_inputs(root, changes):
     (root / "changes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def handoff(revision, entries, review_text):
-    paths = "\n".join(f"- `{path.replace('`', '')}`" for path, _, _ in entries)
-    review = ("Independent ACP review (advisory):\n\n" +
-              "\n".join(f"    {line}" for line in review_text.splitlines())
-              if review_text else "Independent review: not run (not enabled).")
-    return (f"Base revision: `{revision}`\n\nChanged files:\n{paths}\n\n"
-            "Checks: patch size, file type and protected paths. No repository tests ran. CI: unknown.\n\n"
-            f"{review}")
+@dataclass(frozen=True)
+class ReviewResult:
+    evidence: str = field(repr=False)
+
+    def __str__(self):
+        return "Independent review: PASS"
+
+
+def handoff(revision, count, reviewed):
+    verdict = "PASS" if reviewed else "not run"
+    return (f"Base revision: `{revision}`\nChanged files: {count}\n"
+            f"Independent review: {verdict}\nCI: unknown.")
 
 
 class Publisher:
@@ -241,7 +246,7 @@ class Publisher:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "Content-Type": "application/json", "User-Agent": "Cupel-Linear"})
 
-    def publish(self, repo, revision, entries, cancelled, authorize, *, review_text=""):
+    def publish(self, repo, revision, entries, cancelled, authorize, *, reviewed=False):
         upstream, fork, branch = repo["github"], repo["fork"], repo["branch"]
         authorized = False
 
@@ -281,7 +286,7 @@ class Publisher:
         pr = call(upstream, "/pulls", self.upstream_token, {
             "title": "Cupel: delegated Linear implementation", "head": f"{fork.split('/')[0]}:{head}",
             "head_repo": fork.split('/')[1], "base": branch, "draft": True, "maintainer_can_modify": False,
-            "body": handoff(revision, entries, review_text),
+            "body": handoff(revision, len(entries), reviewed),
         })
         url = pr["html_url"]
         if not re.fullmatch(rf"https://github\.com/{re.escape(upstream)}/pull/[1-9][0-9]*", url, re.I):
@@ -321,7 +326,7 @@ class Runner:
                 return await acp.turn(session, text, cancelled, **options)
 
     async def propose(self, event, repo_name, revision, cancelled, *, progress=None):
-        """Return validated change tuples and review evidence (empty if disabled); never publish."""
+        """Return change tuples and a local ReviewResult (None if disabled); never publish."""
         mirror = self.repos[repo_name]["mirror"]
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             root = Path(tmp)
@@ -340,7 +345,7 @@ class Runner:
             tracked = set(listed.split(b"\0"))
             if any(path.encode() in tracked and not (original / path).is_file() for path, _, _ in changes):
                 raise WorkerError("The patch targets a file omitted from the repository snapshot.")
-            review_text = ""
+            result = None
             if self.review and not cancelled():
                 if progress:
                     await progress('Checking the proposed patch in an independent read-only session.')
@@ -364,18 +369,20 @@ class Runner:
                         or not evidence[len("Evidence:"):].strip()
                         or re.search(r"(?im)^\s*VERDICT\s*:", evidence)):
                     raise WorkerError("The independent review did not give an explicit PASS with evidence.")
+                result = ReviewResult(review_text)
             if cancelled():
                 raise Stopped
-            return changes, review_text
+            return changes, result
 
     async def run(self, event, repo_name, revision, session, remember, cancelled, *, authorize_publish=None):
         repo = self.repos[repo_name]
         if authorize_publish is not None:
-            changes, review_text = await self.propose(event, repo_name, revision, cancelled)
-            options = {"review_text": review_text} if review_text else {}
+            changes, review = await self.propose(event, repo_name, revision, cancelled)
+            reviewed = review is not None
+            options = {"reviewed": True} if reviewed else {}
             url = await asyncio.to_thread(self.publisher.publish, repo, revision, changes, cancelled,
                                           authorize_publish, **options)
-            return f"Draft PR: {url}\n\n{handoff(revision, changes, review_text)}", url
+            return f"Draft PR: {url}\n\n{handoff(revision, len(changes), reviewed)}", url
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             checkout = Path(tmp) / "repo"
             checkout.mkdir()
