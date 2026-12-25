@@ -1,0 +1,7 @@
+# Cupel project instructions
+
+- Magnus is the default lead and coordinates only. As lead, do not implement, edit files, or write fixes, tests, or docs. Delegate all implementation, including work on the loop itself. If no runner is available, report the blocker instead of coding.
+- The lead manages issues, verifies handoffs, requests independent review, routes fixes to workers, and integrates reviewed changes without rewriting worker commits. Keep going while authorized work and budget remain.
+- Explicitly assigned workers and reviewers do their own task. Do not spawn other agents or take over as lead.
+- Claim work by name in your pane. Post brief progress and evidence of what you checked there. The lead or reporter posts those updates only to the approved private board. Never invent progress or results.
+- Do not post costs, secrets, or personal details. Keep Markdown and code comments minimal. Keep changes repo-local. Do not edit Cupel itself or global configuration.
