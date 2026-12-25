@@ -2,12 +2,14 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from factory_claims import Claims
 from factory_final import Finals, fingerprint
-from floor import FILTERS, Controller, LocalData, Snapshot, terminal
+from floor import DEMO_CREW, FILTERS, Controller, CrewPoll, LocalData, Snapshot, terminal, theme
 from linear_agent import Store
 from local import PROJECT, main
 from local_board import LocalBoard
@@ -189,7 +191,52 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(render.call_args.args[:2], (39, 10))
         self.assertTrue(render.call_args.kwargs['running'])
         self.assertTrue(render.call_args.kwargs['demo'])
+        self.assertEqual(render.call_args.kwargs['crew'], DEMO_CREW)
         screen.addnstr.assert_called_once_with(0, 0, 39 * 'x', 39, 0)
+
+    def test_crew_sampling_is_opt_in_single_flight_and_discards_demo_overlap(self):
+        started, release = Event(), Event()
+
+        def delayed():
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return (('Kit', 'working'),)
+
+        fixtures = iter((delayed, lambda: (('ada', 'idle'), ('private label', 'working')), lambda: ()))
+        read = Mock(side_effect=lambda: next(fixtures)())
+        poll = CrewPoll()
+        with patch.dict('sys.modules', {'floor_crew': SimpleNamespace(read_crew=read)}):
+            self.assertEqual(poll.poll(0, demo=True), DEMO_CREW)
+            read.assert_not_called()
+            self.assertEqual(poll.poll(0, demo=False), ())
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(poll.poll(2, demo=False), ())
+                self.assertEqual(poll.poll(4, demo=True), DEMO_CREW)
+                read.assert_called_once()
+            finally:
+                release.set()
+                poll.thread.join(5)
+            self.assertEqual(poll.poll(6, demo=False), ())
+            poll.thread.join(5)
+            self.assertEqual(poll.poll(7, demo=False), (('Ada', 'idle'),))
+            poll.poll(8, demo=False)
+            poll.thread.join(5)
+            self.assertEqual(poll.poll(9, demo=False), ())
+            self.assertEqual(poll.status, 'Rex crew unavailable.')
+
+    def test_night_palette_uses_raised_panel_and_contrasting_selection(self):
+        curses = Mock(COLORS=256, A_BOLD=1, A_REVERSE=2, error=RuntimeError)
+        curses.color_pair.side_effect = lambda index: 256 * index
+        screen = Mock()
+        with patch.dict('os.environ', clear=True):
+            styles = theme(screen, curses)
+        self.assertNotEqual(styles['normal'], styles['panel'])
+        self.assertNotEqual(styles['pink'], styles['violet'])
+        self.assertEqual(styles['selected'] & curses.A_REVERSE, 0)
+        self.assertIn((styles['selected'] // 256, 17, 51), [call.args for call in curses.init_pair.call_args_list])
+        screen.bkgd.assert_called_once_with(' ', styles['normal'])
 
     def test_terminal_refuses_clipped_pause_and_cancels_on_resize(self):
         for width, resize, confirmed in (
