@@ -1,9 +1,11 @@
 from pathlib import Path
+from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
 
 from demo import DemoBoard
+from factory import Shift
 from factory_claims import Claims
 from factory_final import Finals
 from linear_agent import Store
@@ -50,6 +52,33 @@ class FinalsTest(unittest.TestCase):
         run = self.claims.acquire(issue, 'worker', 600)
         self.board.transition(issue, 'Todo', 'In Progress')
         return card, run
+
+    def test_finish_rolls_back_outcome_when_intent_cannot_be_saved(self):
+        root = self.path.parent
+        goal = self.board.add('Goal')
+        shift = Shift(self.board, self.claims, None, root,
+                      dict(goal=goal, repository='demo/repo', tasks={self.a: ['.']}))
+        shift.closing = False
+        self.claims.store.save('''CREATE TRIGGER reject_intent BEFORE INSERT ON factory_final
+                                   BEGIN SELECT RAISE(ABORT, 'fixture'); END''')
+        with shift.leadership():
+            card, run = self.start(self.a)
+            with self.assertRaises(IntegrityError):
+                shift.finish(card, run, 'a' * 40, dict(outcome='completed', evidence='Local evidence'), None)
+            self.assertIsNone(self.claims.store.one('SELECT 1 FROM factory_result WHERE run=?', run))
+            self.assertEqual(shift.finals.pending(), set())
+            self.assertFalse(self.board.messages)
+            self.claims.store.save('DROP TRIGGER reject_intent')
+            self.board.fail = ('transition', self.a)
+            shift.finish(card, run, 'a' * 40, dict(outcome='completed', evidence='Local evidence'), None)
+            self.assertEqual(shift.latest(self.a)['outcome'], 'completed')
+            self.assertEqual(shift.finals.pending(), {self.a})
+        self.reopen()
+        self.finals.flush()
+        self.assertEqual(self.finals.pending(), set())
+        self.assertEqual(self.claims.active(), [])
+        self.assertEqual(self.board.cards[self.a]['comments'], [
+            f'HANDOFF: completed; worker; run {run}; revision {"a" * 40}; checks not confirmed. Details saved locally.'])
 
     def test_partial_delivery_retries_after_restart_without_stalling_siblings(self):
         card, run = self.start(self.a)
