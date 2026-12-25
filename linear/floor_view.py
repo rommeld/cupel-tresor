@@ -115,16 +115,13 @@ def sky(screen, y, x, w, tick):
     screen.put(y + 5, x + w // 2 - 8, '  NIGHT SHIFT  ', 'gold')
 
 
-def slab(screen, y, left, width, depth, name, status, hue, lamp):
+def slab(screen, y, left, width, depth):
     shift = 2 * depth
     screen.put(y - depth, left + shift, '.' + '_' * (width - 2) + '.', 'ice')
     for level in range(1, depth):
         edge = left + shift - 2 * level
         screen.put(y - depth + level, edge, '/ ' + '.' * (width - 4) + ' /' + ':|' * level, 'muted')
     screen.put(y, left, '+' + '=' * (width - 2) + '+', 'ice')
-    for line, text, style in ((1, name, hue), (2, status, lamp)):
-        screen.put(y + line, left, '|' + ' ' * (width - 2) + '|', 'panel')
-        screen.put(y + line, left + (width - len(text)) // 2, text, style)
     for line in range(3):
         face = ':' * (shift - line) + '/'
         screen.put(y + line, left + width, face, 'violet')
@@ -160,6 +157,7 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
     if h >= 23:
         crossover = y + (h + 5) // 2
         conveyor(screen, crossover, x + w // 12, 5 * w // 6, 3, mode, tick + w // 3)
+    plaques = []
     for i, (name, state) in enumerate(people):
         status, lamp = STATUS[state] if state else ('EMPTY', 'muted')
         hue, antenna, head, eyes, body, props = BOT[i]
@@ -173,7 +171,9 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
         name = name or f'Dock {i + 1}'
         if projected:
             front, bay = divmod(i, 3)
-            width, depth = (w // 8 + 1, 2) if compact else (w // 7 + 1, 3)
+            width, depth = (max(11, w // 8 + 1), 2) if compact else (w // 7 + 1, 3)
+            if len(name) > width - 2:
+                name = f'Job {i + 1}'
             center = x + (2 * bay + 1) * w // 6 + (w // 12 if not front else -(w // 12 + 4))
             if compact:
                 level = 4 - (bay > 0) if not front else min(h - 3, 8 + (h - 11) // 2) - (bay == 1)
@@ -182,7 +182,9 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
             floor = y + level
             left = max(x + 1, min(x + w - width - 2 * depth - 2, center - width // 2))
             center = left + width // 2
-            slab(screen, floor, left, width, depth, name, status, hue if state else 'muted', lamp)
+            slab(screen, floor, left, width, depth)
+            plaques.extend(((floor + 1, left, width, name, hue if state else 'muted'),
+                            (floor + 2, left, width, status, lamp)))
             art = (head, eyes) if compact else (antenna, head, eyes, body)
             if not state:
                 art = ('.___.', '|   |')
@@ -200,6 +202,9 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
             name = f'Job {i + 1}'
         screen.put(text_y, left + (width - len(name)) // 2, name, hue if state else 'muted')
         screen.put(text_y + 1, left + (width - len(status)) // 2, status, lamp)
+    for line, left, width, text, style in plaques:
+        screen.put(line, left, '|' + ' ' * (width - 2) + '|', 'panel')
+        screen.put(line, left + (width - len(text)) // 2, text, style)
 
 
 def tasks(screen, y, x, w, h, rows, selected):

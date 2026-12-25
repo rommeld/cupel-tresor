@@ -69,6 +69,20 @@ class FloorViewTest(unittest.TestCase):
                 self.assertIn('LOCAL-1', '\n'.join(lines))
                 self.assertEqual(any('#####' in line for line in lines), w >= 103)
 
+    def test_demo_station_plaques_survive_foreground_overlap(self):
+        expected = dict(Ada='WORK', Lin='IDLE', Ivy='WORK', Max='WAITING', Kit='WORK', Jo='OFFLINE')
+        for w, h in ((79, 24), (103, 36), (140, 45), (213, 54)):
+            for tick in (0, 2, 7):
+                lines = plain(render(w, h, [task(1)], 0, False, tick, demo=True, running=True))
+                for name, state in expected.items():
+                    with self.subTest(w=w, h=h, tick=tick, name=name):
+                        y, line = next((y, line) for y, line in enumerate(lines) if f' {name} ' in line)
+                        index = line.index(f' {name} ')
+                        left, right = line.rfind('|', 0, index + 1), line.find('|', index + len(name) + 2)
+                        self.assertGreaterEqual(left, 0)
+                        self.assertGreater(right, index)
+                        self.assertRegex(lines[y + 1][left:right + 1], rf'^\| +{state} +\|$')
+
     def test_crew_animation_and_sources_do_not_invent_live_status(self):
         rows = [task(1, state='In Progress', worker='Worker-1'), task(2, state='In Progress', worker='Stale')]
         base = plain(render(80, 24, rows, 0, False, 0, crew=CREW))
