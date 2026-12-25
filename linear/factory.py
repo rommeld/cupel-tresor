@@ -3,9 +3,11 @@
 import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import tempfile
 import threading
@@ -13,7 +15,7 @@ import time
 import uuid
 
 import factory_publish
-from factory_board import Board
+from factory_board import Board, issue_link
 from factory_claims import Claims
 from factory_alerts import Alerts
 from factory_final import Finals, fingerprint
@@ -70,6 +72,10 @@ def open_goal(card):
     return card and card['state'] in ('Backlog', 'Todo', 'In Progress')
 
 
+STEPS = ('Preparing to start.', 'Reading the repository.', 'Preparing an isolated patch.',
+         'Checking the proposed patch in an independent read-only session.', 'Running required checks in isolation.')
+
+
 class Reporter:
     """One host-side comment outbox. Worker text never selects a Linear mutation or credentials."""
 
@@ -107,10 +113,22 @@ class Reporter:
         self._enqueue(issue, body, key, strict=False)
         self.flush(strict=False)
 
+    def send_summary(self, issue, body, key, expected_owner):
+        owner = self._owner(issue)
+        if owner != expected_owner:
+            raise WorkerError('Summary target was reassigned.')
+        self.store.save('INSERT OR IGNORE INTO factory_report(project,issue,key,body,owner) VALUES(?,?,?,?,?)',
+                        self.project, issue, key, body, owner)
+        row = self.store.one('SELECT owner FROM factory_report WHERE key=?', key)
+        if not row or row['owner'] != owner:
+            raise WorkerError('Pending summary has a different owner snapshot.')
+        self.board.comment(issue, body, key)
+
     def flush(self, *, strict=True, issue=None):
         with self.lock:
             with self.store.db() as db:
                 rows = db.execute("""SELECT * FROM factory_report WHERE project=? AND key GLOB 'status:*'
+                                     AND key NOT GLOB 'status:*:summary:*'
                                      ORDER BY seq""", (self.project,)).fetchall()
             failed, first_error = set(), None
             for row in rows:
@@ -164,6 +182,7 @@ class Shift:
         self.root = root
         self.pause = root / f'{claims.project}.paused'
         self.goal, self.repo = options['goal'], options['repository']
+        self.project_updates = options.get('project_updates') is True
         self.explicit = options.get('tasks', {})
         self.scopes = dict(self.explicit)
         self.child_paths = options.get('child_paths')
@@ -193,6 +212,11 @@ class Shift:
         claims.store.save('''CREATE TABLE IF NOT EXISTS factory_result (
             project TEXT, goal TEXT, repo TEXT, issue TEXT, run TEXT PRIMARY KEY,
             revision TEXT, fingerprint TEXT, outcome TEXT, artifact TEXT)''')
+        claims.store.save('''CREATE TABLE IF NOT EXISTS factory_step (
+            run TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, step INTEGER NOT NULL, updated TEXT NOT NULL)''')
+        claims.store.save('''CREATE TABLE IF NOT EXISTS factory_summary (
+            project TEXT, goal TEXT, channel TEXT, digest TEXT, generation INTEGER, delivered INTEGER,
+            PRIMARY KEY(project, goal, channel))''')
 
     def discover(self, cards):
         if self.child_paths is not None:
@@ -246,7 +270,7 @@ class Shift:
             return False
         return True
 
-    def queue(self, cards, *, reserved=None):
+    def queue(self, cards, *, reserved=None, reporting=False):
         """Return the same dispatch decisions for both operator preview and execution."""
         self.discover(cards)
         pending_results = self.finals.pending()
@@ -276,30 +300,36 @@ class Shift:
             if reserved is not None and issue != reserved:
                 continue
             card = cards.get(issue)
-            label = card['identifier'] if card else issue
+            label = self._reference(cards, issue) if reporting else card['identifier'] if card else issue
+            if reporting and (not card or issue not in self.scopes):
+                continue
             if issue in publications:
-                lines['Blocked'].append(f'{label}: publication unresolved; inspect before retrying')
+                actor = '; operator to inspect' if reporting else '; inspect before retrying'
+                lines['Blocked'].append(f'{label}: publication unresolved{actor}')
                 continue
             if issue in pending_results or issue in conflicts:
                 run = active.get(issue, {}).get('run', '')
                 step = 'conflict; inspect before reconcile' if issue in conflicts else 'delivery pending; flush'
-                lines['Blocked'].append(f'{label}: {step} {run}')
+                lines['Blocked'].append(f'{label}: {step}; operator to act' if reporting else f'{label}: {step} {run}')
                 continue
             if issue in active:
                 row = active[issue]
                 flag = 'stale; inspect artifacts, then reconcile' if issue in stale else 'working'
-                lines['Now'].append(f"{label} {row['worker']} {row['run']} ({flag})")
+                lines['Now'].append(f'{label}: {self._claim_step(card, row, issue in stale)}' if reporting else
+                                    f"{label} {row['worker']} {row['run']} ({flag})")
                 continue
             if not card or issue not in self.scopes:
                 lines['Blocked'].append(f'{label}: missing or no longer approved')
                 self.reasons.add('recovery')
                 continue
             state = card['state']
-            pending = [cards.get(i, {}).get('identifier', i) for i in card['blockers']
+            pending = [self._reference(cards, i) if reporting else cards.get(i, {}).get('identifier', i)
+                       for i in card['blockers']
                        if cards.get(i, {}).get('state') != 'Done' or i in active or i in unsettled]
             if state == 'In Review':
                 self.reasons.add('review')
-                lines['Needs review'].append(label)
+                draft = self._draft(card) if reporting else ''
+                lines['Needs review'].append(f'{label}: human reviewer{draft}' if reporting else label)
                 continue
             if state in ('Done', 'Canceled', 'Duplicate'):
                 continue
@@ -310,8 +340,12 @@ class Shift:
             elif state == 'In Progress':
                 reason = 'In Progress without a claim; inspect before moving to Backlog'
                 self.reasons.add('recovery')
+                if reporting:
+                    lines['Now'].append(f'{label}: unconfirmed; operator to inspect')
+                    continue
             elif card['delegate'] or not self.eligible_state(card, cards):
-                reason = 'already delegated' if card['delegate'] else state
+                reason = ('already delegated' if card['delegate'] else
+                          'awaiting an approved task state' if reporting and state != 'Backlog' else state)
                 if not card['delegate'] and state == 'Backlog' and self.latest(issue):
                     reason = 'Backlog; inspect the last run before requeuing'
                     self.reasons.add('blocked')
@@ -333,12 +367,64 @@ class Shift:
                 occupied.add(issue)
                 slots -= 1
                 turns -= self.turns
-                lines['Next'].append(f"{label} (priority {card['priority']}, unblocked)")
+                priority = card['priority']
+                if reporting:
+                    priority = priority if type(priority) is int and 1 <= priority <= 4 else 'unset'
+                    milestone = f'milestone {order[card["milestone"]] + 1}, ' if card['milestone'] in order else ''
+                    lines['Next'].append(f'{label} ({milestone}priority {priority}, dependencies clear)')
+                else:
+                    lines['Next'].append(f"{label} (priority {priority}, unblocked)")
                 continue
+            if reporting:
+                actor = ('dependency owner' if pending else 'delegate' if card['delegate'] else
+                         'assignee' if card['assignee'] else 'operator')
+                reason += f'; {actor} to act'
             lines['Blocked'].append(f'{label}: {reason}')
         summary = '\n\n'.join(f"**{name}**: {', '.join(entries) or 'none'}" for name, entries in lines.items())
-        summary += f'\n\n**Limits**: {spent} of {self.limit} turns spent; {self.workers} workers maximum.'
+        if not reporting:
+            summary += f'\n\n**Limits**: {spent} of {self.limit} turns spent; {self.workers} workers maximum.'
         return ready, summary
+
+    def _reference(self, cards, issue):
+        if issue not in cards or issue not in self.scopes:
+            return 'unlisted dependency'
+        label = cards[issue]['identifier']
+        if not re.fullmatch(r'[A-Z][A-Z0-9]{0,31}-[1-9][0-9]{0,11}', label):
+            return 'scoped issue'
+        url = issue_link(label, getattr(self.board, 'issue_links', {}).get(issue))
+        return f'[{label}]({url})' if url else label
+
+    def _note_step(self, card, run, step):
+        self.claims.store.save('''INSERT INTO factory_step(run, fingerprint, step, updated)
+            SELECT run, ?, ?, ? FROM factory_claim WHERE project=? AND issue=? AND run=? AND expires>?
+            ON CONFLICT(run) DO UPDATE SET step=excluded.step, updated=excluded.updated
+            WHERE factory_step.fingerprint=excluded.fingerprint AND factory_step.step < excluded.step''',
+            fingerprint(card), STEPS.index(step), stamp(), self.claims.project, card['id'], run, time.time())
+
+    def _claim_step(self, card, row, stale):
+        step = self.claims.store.one('SELECT * FROM factory_step WHERE run=?', row['run'])
+        flag = 'stale · ' if stale else ''
+        if (card['state'] != 'In Progress' or not step or step['fingerprint'] != fingerprint(card)
+                or not re.fullmatch(r'worker-[1-9][0-9]{0,3}', row['worker'])):
+            return flag + 'unconfirmed; operator to inspect'
+        return f"{flag}{row['worker']} · {STEPS[step['step']]} · updated {step['updated']}"
+
+    def _draft(self, card):
+        issue = card['id']
+        store = self.claims.store
+        row = self.latest(issue)
+        if (not row or row['outcome'] != 'completed' or not row['artifact']
+                or row['fingerprint'] != fingerprint(card | {'delegate': None}) or not store.one(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_promotion'")):
+            return ''
+        draft = store.one('''SELECT url, upstream FROM factory_promotion
+            WHERE project=? AND issue=? AND run=? AND artifact_id=? AND complete=1''',
+            self.claims.project, issue, row['run'], row['artifact'])
+        if (draft and re.fullmatch(r'[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+', draft['upstream'])
+                and re.fullmatch(rf'https://github\.com/{re.escape(draft["upstream"])}/pull/[1-9][0-9]*',
+                                 draft['url'] or '')):
+            return f'; [private draft]({draft["url"]})'
+        return ''
 
     def read_board(self):
         def verify_project():
@@ -604,9 +690,9 @@ class Shift:
         async def progress(stage):
             if cancelled():
                 raise Stopped
-            if stage not in ('Reading the repository.', 'Preparing an isolated patch.',
-                             'Checking the proposed patch in an independent read-only session.',
-                             'Running required checks in isolation.'):
+            if stage in STEPS[1:]:
+                await asyncio.to_thread(self._note_step, card, run, stage)
+            else:
                 stage = 'Working.'
             await asyncio.to_thread(self.reporter.notify, issue,
                                     f'[{worker} · {run} · {stamp()}] PROGRESS\n\n{stage}', run + ':' + stage)
@@ -705,6 +791,8 @@ class Shift:
             if self.goal not in cards:
                 raise WorkerError('Goal not visible.')
             if not open_goal(cards[self.goal]):
+                if cards[self.goal]['state'] == 'Done':
+                    await asyncio.to_thread(self.report_completed_goal, cards)
                 return 'Goal closed.'
             self.discover(cards)
             if isinstance(self.board, Board):
@@ -725,6 +813,8 @@ class Shift:
                                 self.closing = True
                                 for job in jobs:
                                     job.cancel()
+                                if cards.get(self.goal, {}).get('state') == 'Done':
+                                    await asyncio.to_thread(self.report_completed_goal, cards)
                                 if self.goal not in cards and not jobs:
                                     raise WorkerError('Goal not visible.')
                                 return 'Goal closed or no longer visible.'
@@ -734,10 +824,15 @@ class Shift:
                                 cards = await asyncio.to_thread(self.read_board)
                                 if not open_goal(cards.get(self.goal)):
                                     continue
-                            ready, summary = self.queue(cards)
+                            ready, summary = self.queue(cards, reporting=True)
                             await asyncio.to_thread(self.summarize, cards, summary)
                             if ready and not self.stopped():
+                                previous_jobs = len(jobs)
                                 await self.dispatch(group, jobs, cards, ready)
+                                if len(jobs) > previous_jobs:
+                                    live = await asyncio.to_thread(self.read_board)
+                                    if open_goal(live.get(self.goal)):
+                                        await asyncio.to_thread(self.report_live_summary, live)
                         except (WorkerError, OSError):
                             if not jobs:
                                 raise
@@ -836,6 +931,7 @@ class Shift:
                 if (not self.launchable(current, goal, card, run, scopes[issue], 'In Progress')
                         or not self.claims.spend(self.limit, self.turns)):
                     continue
+                self._note_step(current[issue], run, STEPS[0])
                 job = group.create_task(self.work(current[issue], current, run, revision, worker))
                 jobs[job] = current[issue], run, revision
                 launched = True
@@ -874,11 +970,79 @@ class Shift:
                 except TimeoutError:
                     pass
 
+    def report_live_summary(self, cards):
+        self.summarize(cards, self.queue(cards, reporting=True)[1])
+
+    def report_completed_goal(self, cards):
+        self.report_live_summary(cards)
+        self.reasons.clear()
+
+    def _send_summary(self, channel, body, send):
+        store = self.claims.store
+        scope = self.claims.project, self.goal, channel
+        digest = sha256(body.encode()).hexdigest()
+        prefix = f'status:{self.claims.project}:{self.goal}:summary:'
+        with store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''INSERT INTO factory_summary VALUES (?,?,?,?,1,0)
+                ON CONFLICT(project,goal,channel) DO UPDATE SET digest=excluded.digest,
+                generation=generation+1, delivered=0 WHERE digest<>excluded.digest''', (*scope, digest))
+            row = db.execute('SELECT generation, delivered FROM factory_summary WHERE project=? AND goal=? AND channel=?',
+                             scope).fetchone()
+            generation, delivered = row['generation'], row['delivered']
+            key = f'{self.goal}:{channel}:{generation}:{digest}'
+            if channel == 'goal':
+                pending = db.execute('SELECT owner FROM factory_report WHERE key=?', (prefix + key,)).fetchone()
+                if pending:
+                    # Older summaries could be marked delivered even while still queued.
+                    delivered = 0
+                    if pending['owner'] is None:
+                        generation += 1
+                        key = f'{self.goal}:{channel}:{generation}:{digest}'
+                    db.execute('UPDATE factory_summary SET generation=?, delivered=0 WHERE project=? AND goal=? AND channel=?',
+                               (generation, *scope))
+                db.execute('DELETE FROM factory_report WHERE project=? AND issue=? AND key GLOB ? AND key<>?',
+                           (self.claims.project, self.goal, prefix + '*', prefix + key))
+                key = prefix + key
+            else:
+                key = 'summary:' + key
+        if not delivered:
+            send(body, key)
+            with store.db() as db:
+                db.execute('''UPDATE factory_summary SET delivered=1
+                    WHERE project=? AND goal=? AND channel=? AND generation=?''', (*scope, generation))
+                if channel == 'goal':
+                    db.execute('DELETE FROM factory_report WHERE key=?', (key,))
+
     def summarize(self, cards, summary):
-        previous = next((msg for msg in reversed(cards[self.goal]['comments']) if msg.startswith('Grandmaster\n')), '')
-        body = 'Grandmaster\n\n' + summary
-        if previous != body and not self.stopped():
-            self.reporter.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
+        if self.stopped() or self.goal not in cards or getattr(self.board, 'project', self.claims.project) != self.claims.project:
+            return
+        tasks = [cards[i] for i in self.scopes.keys() & cards.keys()]
+        outcomes = []
+        for n, milestone in enumerate(self.board.milestones, 1):
+            states = [card['state'] for card in tasks if card['milestone'] == milestone]
+            if states:
+                outcomes.append(f'Milestone {n}: {states.count("Done")}/{len(states)} done')
+        unscheduled = [card['state'] for card in tasks if card['milestone'] not in self.board.milestones]
+        if unscheduled:
+            outcomes.append(f'Unscheduled: {unscheduled.count("Done")}/{len(unscheduled)} done')
+        decisions = summary.partition('\n\n**Blocked**: ')[2]
+        update = ('**Milestone outcomes**: ' + ('; '.join(outcomes) or 'none') +
+                  '\n\n**Unresolved decisions**\n\n**Blocked**: ' + decisions)
+        try:
+            if not self.project_updates:
+                raise WorkerError('Project updates disabled.')
+            health = 'onTrack' if decisions.startswith('none\n') else 'atRisk'
+            self._send_summary('project', update, lambda body, key: self.board.project_update(body, key, health=health))
+        except (WorkerError, OSError, AttributeError):
+            summary += '\n\n**Project update (manual)**\n\n' + update
+        goal = cards[self.goal]
+        owner = json.dumps([goal['assignee'], goal['delegate']])
+        try:
+            self._send_summary('goal', 'Grandmaster\n\n' + summary,
+                               lambda body, key: self.reporter.send_summary(self.goal, body, key, owner))
+        except (WorkerError, OSError):
+            pass
 
 
 def configured_shift(root, linear):

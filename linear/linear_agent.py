@@ -237,13 +237,21 @@ class Linear:
         if not result["agentSessionUpdate"]["success"]:
             raise WorkerError("Linear did not confirm the PR link.")
 
-    def delegated(self, session, issue_id=None):
+    def delegated_issue(self, session):
         result = self.graph("""query($id: String!) { agentSession(id:$id) {
             appUser { id } issue { id delegate { id } }
-        } }""", {"id": session}, self.token())["agentSession"]
+        } }""", {"id": session}, self.token())["agentSession"] or {}
         issue = result.get("issue") or {}
-        return ((issue_id is None or issue.get('id') == issue_id) and
-                (issue.get("delegate") or {}).get("id") == result["appUser"]["id"])
+        installation = self.store.one('SELECT app FROM installation WHERE workspace=?', self.config['workspace'])
+        if (installation and (result.get('appUser') or {}).get('id') == installation['app']
+                and (issue.get('delegate') or {}).get('id') == installation['app']
+                and isinstance(issue.get('id'), str) and ID.fullmatch(issue['id'])):
+            return issue['id'].lower()
+        return None
+
+    def delegated(self, session, issue_id=None):
+        issue = self.delegated_issue(session)
+        return issue is not None and (issue_id is None or issue == issue_id)
 
 
 def identifier(value):
@@ -441,28 +449,28 @@ class Bridge:
             if not same:
                 self.store.save("UPDATE session SET repo=?,revision=?,acp=NULL WHERE id=?", name, revision, row["session"])
             return "elicitation", "What should I investigate in that repository?", None
-        if edit and not await asyncio.to_thread(self.linear.delegated, row["session"]):
-            return "elicitation", "Delegate the issue to Cupel before asking it to open a draft PR.", None
         if cancelled():
             raise Stopped
+        if edit:
+            issue = await asyncio.to_thread(self.linear.delegated_issue, row['session'])
+            if not issue:
+                return 'elicitation', 'Delegate the issue to Cupel before asking it to open a draft PR.', None
+
+            def authorize():
+                return row['actor'] in self.delegates and self.linear.delegated(row['session'], issue)
+
+            answer, url = await self.runner.implement(row | {'text': text}, name, revision, cancelled,
+                store=self.store, workspace=self.linear.config['workspace'], issue=issue, authorize=authorize)
+            return 'response', answer, url
         acp = session["acp"] if same else None
 
         def remember(identifier):
             self.store.save("UPDATE session SET repo=?,revision=?,acp=?,pending_question=NULL WHERE id=?",
                             name, revision, identifier, row["session"])
 
-        def verify_delegation():
-            try:
-                allowed = self.linear.delegated(row["session"])
-            except Exception as error:
-                raise WorkerError("No draft PR was published. Linear could not confirm that the issue is still delegated to Cupel.") from error
-            if not allowed:
-                raise WorkerError("No draft PR was published. The issue is no longer delegated to Cupel.")
-
         if acp:
             remember(acp)
-        answer, url = await self.runner.run(row | {"text": text}, name, revision, acp, remember, cancelled,
-                                            authorize_publish=verify_delegation if edit else None)
+        answer, url = await self.runner.run(row | {"text": text}, name, revision, acp, remember, cancelled)
         return "response", answer, url
 
 

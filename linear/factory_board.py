@@ -3,6 +3,7 @@
 from datetime import datetime
 from functools import wraps
 from math import isfinite
+import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from linear_agent_worker import WorkerError
@@ -14,7 +15,7 @@ ISSUE = SCOPE + """ identifier title description priority state { id name }
 PAGE = "pageInfo { hasNextPage endCursor }"
 COMMENT = 'id body createdAt'
 RELATION = 'id type issue { id }'
-ISSUE_PAGE = ISSUE + f'''comments(first:5) {{ nodes {{ {COMMENT} }} {PAGE} }}
+ISSUE_PAGE = ISSUE + f'''url comments(first:5) {{ nodes {{ {COMMENT} }} {PAGE} }}
     inverseRelations(first:5) {{ nodes {{ {RELATION} }} {PAGE} }}'''
 
 
@@ -41,6 +42,13 @@ def text(value):
 def priority_value(value):
     require(type(value) is int and 0 <= value <= 4, "Invalid Linear priority.")
     return value
+
+
+def issue_link(identifier, url):
+    if not re.fullmatch(r'[A-Z][A-Z0-9]{0,31}-[1-9][0-9]{0,11}', identifier) or not isinstance(url, str):
+        return None
+    match = re.fullmatch(rf'(https://linear\.app/[a-zA-Z0-9_-]+/issue/{identifier})(?:/[^/?#]+)?', url)
+    return match[1] if match else None
 
 
 def checked(method):
@@ -80,6 +88,7 @@ class Board:
         self.linear = linear
         self.workspace, self.team, self.project = (uid(linear.config[k]) for k in ("workspace", "team", "project"))
         self.milestones = []
+        self.issue_links = {}
 
     def _graph(self, token, query, **variables):
         data = self.linear.graph(query, variables, token)
@@ -168,7 +177,7 @@ class Board:
             order = node["sortOrder"]
             require(type(order) in (int, float) and isfinite(order))
             milestones.append((order, ref(node)))
-        result = {}
+        result, links = {}, {}
         for issue in self._project_nodes(token, "issues", ISSUE_PAGE, issues=True):
             self._scope(issue)
             identifier = ref(issue)
@@ -186,7 +195,10 @@ class Board:
                 comments=[body for _, _, body in sorted(comments)],
                 assignee=ref(issue["assignee"]), delegate=ref(issue["delegate"]),
             )
+            if link := issue_link(result[identifier]['identifier'], issue.get('url')):
+                links[identifier] = link
         self.milestones = [identifier for _, identifier in sorted(milestones)]
+        self.issue_links = links
         return result
 
     def _mutate(self, token, query, field, variables, confirmed):
@@ -197,6 +209,33 @@ class Board:
             # Never send a second mutation here. The first can have committed.
             if not confirmed():
                 raise WorkerError("Linear did not confirm the board write.") from error
+
+    @checked
+    def project_update(self, body, key, *, health):
+        config = self.linear.config
+        require(config.get('factory', {}).get('project_updates') is True
+                and uid(config['project']) == self.project and uid(config['team']) == self.team,
+                'Project updates are not enabled for this board.')
+        require(health in ('onTrack', 'atRisk'), 'Invalid project update health.')
+        body = text(body)
+        update_id = str(uuid5(NAMESPACE_URL, f'cupel:project-update:{self.project}:' + text(key)))
+        token = self._token()
+        teams = list(self._project_nodes(token, 'teams', 'id private'))
+        require(len(teams) == 1 and ref(teams[0]) == self.team and teams[0]['private'] is True,
+                'Project updates require the configured private team only.')
+
+        def confirmed():
+            for update in self._project_nodes(token, 'projectUpdates', 'id body'):
+                if ref(update) == update_id:
+                    require(update['body'] == body, 'Project update key already has a different body.')
+                    return True
+            return False
+
+        if not confirmed():
+            self._mutate(token, '''mutation BoardProjectUpdate($input: ProjectUpdateCreateInput!) {
+                projectUpdateCreate(input:$input) { success }
+            }''', 'projectUpdateCreate', {'input': {'id': update_id, 'projectId': self.project,
+                                                   'body': body, 'health': health}}, confirmed)
 
     @checked
     def comment(self, issue_id, body, key):
