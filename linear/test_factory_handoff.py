@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,7 +22,7 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         self.results = {}
         self.prompts = {}
 
-    def shift(self, *, project='fixture', repo='fixture/code', tasks=None):
+    def shift(self, *, project='fixture', repo='fixture/code', tasks=None, workers=1):
         async def worker(event, *_):
             issue = event['issue']
             self.prompts[issue] = json.loads(event['text'].splitlines()[-1])
@@ -30,7 +31,7 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         claims = Claims(Store(self.root / 'db'), project)
         runner = SimpleNamespace(repos={repo: {}}, revision=lambda _: 'fixture-base', run=worker)
         return Shift(self.board, claims, runner, self.root, dict(goal=self.goal, repository=repo,
-                     turn_limit=10, tasks=self.tasks if tasks is None else tasks))
+                     turn_limit=10, workers=workers, tasks=self.tasks if tasks is None else tasks))
 
     def request(self, question):
         self.results[self.a] = dict(outcome='blocked', peer=self.b, reason=question)
@@ -131,6 +132,54 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
                               ['HELP', 'HELP', 'BLOCKED', 'BLOCKED', 'HANDOFF', 'HANDOFF'])
         for text in (question, 'Superseded fixture result.', 'The fixture check selected alpha.', 'Use alpha.'):
             self.assertNotIn(text, str(self.board.messages))
+
+    async def test_parallel_helper_cannot_resolve_a_question_it_never_received(self):
+        self.board.transition(self.b, 'Backlog', 'Todo')
+        self.request('Which fixture mode applies?')
+        self.answer('Completed unrelated fixture work.', 'Use mode one.')
+        helper_started, requester_blocked, release_helper = (asyncio.Event() for _ in range(3))
+        loop = asyncio.get_running_loop()
+        shift = self.shift(workers=2)
+        flush = shift.finals.flush
+
+        def observe_flush():
+            flush()
+            if self.board.cards[self.a]['state'] == 'Backlog' and self.a not in shift.finals.pending():
+                loop.call_soon_threadsafe(requester_blocked.set)
+
+        shift.finals.flush = observe_flush
+        run = shift.runner.run
+
+        async def parallel_worker(event, *args):
+            if event['issue'] == self.a:
+                await helper_started.wait()
+            answer = await run(event, *args)
+            if event['issue'] == self.b:
+                helper_started.set()
+                await release_helper.wait()
+            return answer
+
+        shift.runner.run = parallel_worker
+        running = asyncio.create_task(shift.run())
+        try:
+            await asyncio.wait_for(requester_blocked.wait(), 5)
+            self.assertNotIn('peer_requests', self.prompts[self.b])
+            cards = self.board.read()
+            preview = json.loads(shift.prompt(cards[self.b], cards).splitlines()[-1])
+            self.assertEqual(preview['peer_requests'][0]['issue'], self.a)
+            release_helper.set()
+            await asyncio.wait_for(running, 5)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+        blocked = shift.latest(self.a)
+        self.board.transition(self.b, 'In Review', 'Done')
+        self.results[self.a] = dict(outcome='completed', evidence='Incorrectly resumed.')
+        restarted = self.shift()
+        await restarted.run()
+        self.assertEqual(restarted.latest(self.a), blocked)
+        self.assertEqual(restarted.claims.spent(), 2)
 
     async def test_old_peer_completion_cannot_trigger_another_resume(self):
         self.board.transition(self.b, 'Backlog', 'Todo')
