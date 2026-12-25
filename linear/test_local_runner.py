@@ -24,6 +24,8 @@ assert sys.argv[1:3] == ['--plain', '--trajectory'] and len(sys.argv) == 4
 assert 'local implementation worker, not the lead' in prompt
 assert '["src"]' in prompt and 'Do not commit, push, or merge' in prompt
 assert 'Run relevant tests' in prompt and 'Keep the handoff private' in prompt
+assert 'clarification_required: include question' in prompt and 'failed or verification_failed: include reason' in prompt
+assert 'Do not include peer.' in prompt and 'Optionally include peer' not in prompt
 assert subprocess.check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD']).strip() == b'HEAD'
 task = prompt.splitlines()[-1]
 if task == 'wait':
@@ -56,11 +58,16 @@ else:
     assert Path(os.environ['TMPDIR']) == Path(sys.argv[3]).parent
     subprocess.run([sys.executable, '-m', 'unittest', 'test_fixture'], check=True)
 
-answer = json.dumps(dict(version=1, outcome='completed', evidence='Fixture passed.'))
+answer = json.dumps(dict(version=1, outcome='completed', evidence='Fixture passed.', checks=['unittest']))
 if task == 'invalid':
     answer += ' trailing prose'
-if task == 'blocked':
-    answer = json.dumps(dict(version=1, outcome='blocked', reason='Fixture blocked.'))
+elif task == 'clarification_required':
+    answer = json.dumps(dict(version=1, outcome=task, question='Which behavior is expected?'))
+elif task in ('blocked', 'failed', 'verification_failed', 'peer'):
+    answer = dict(version=1, outcome='blocked' if task == 'peer' else task, reason='Fixture did not pass.')
+    if task == 'peer':
+        answer['peer'] = '00000000-0000-0000-0000-000000000001'
+    answer = json.dumps(answer)
 step = dict(source='agent', message=answer)
 if task == 'truncated':
     step['extra'] = {'stop_reason': 'length'}
@@ -101,11 +108,15 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         return checkout, self.runner.run(event, 'local/repo', self.revision, None, self.remembered.append, cancelled)
 
     async def test_preserves_scoped_changes_and_returns_only_private_handoff(self):
-        for name, outcome in (('edit', 'completed'), ('blocked', 'blocked')):
+        for outcome, fields in (
+            ('completed', dict(evidence='Fixture passed.', checks=['unittest'])),
+            ('clarification_required', dict(question='Which behavior is expected?')),
+            *((outcome, dict(reason='Fixture did not pass.')) for outcome in ('blocked', 'failed', 'verification_failed')),
+        ):
             with self.subTest(outcome=outcome):
-                checkout, run = self.task(name)
+                checkout, run = self.task(outcome)
                 answer, url = await run
-                self.assertEqual(json.loads(answer)['outcome'], outcome)
+                self.assertEqual(json.loads(answer), dict(version=1, outcome=outcome, **fields))
                 self.assertIsNone(url)
                 self.assertEqual(self.remembered[-1], checkout.name)
                 self.assertEqual((checkout / 'src' / 'edit').read_text(), 'fixture change')
@@ -125,8 +136,8 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
                     await run
                 self.assertTrue(checkout.is_dir())
 
-    async def test_rejects_non_json_and_truncated_final_message(self):
-        for name in ('invalid', 'truncated'):
+    async def test_rejects_invalid_final_message(self):
+        for name in ('invalid', 'truncated', 'peer'):
             with self.subTest(name=name):
                 _, run = self.task(name)
                 with self.assertRaises(WorkerError):

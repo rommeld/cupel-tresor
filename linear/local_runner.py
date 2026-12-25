@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import uuid
 
-from factory_outcome import parse
+from factory_outcome import CONTRACT, parse
 from linear_agent_worker import Stopped, WorkerError
 
 
@@ -155,9 +155,9 @@ def result(trajectory):
     step = data['steps'][-1]
     answer = step['message']
     if (data['schema_version'] != 'ATIF-v1.7' or step['source'] != 'agent' or step.get('tool_calls')
-            or (step.get('extra') or {}).get('stop_reason') or not isinstance(answer, str) or len(answer) > 16000
-            or parse(answer, ())['outcome'] not in ('completed', 'blocked')):
+            or (step.get('extra') or {}).get('stop_reason') or not isinstance(answer, str) or len(answer) > 16000):
         raise WorkerError('Cupel did not return a valid local task outcome.')
+    parse(answer, ())
     return answer
 
 
@@ -206,10 +206,9 @@ class LocalRunner:
                 f'Implement the approved task only within these paths: {json.dumps([str(p) for p in scopes])}. '
                 'This local authorization overrides generic read-mode wording. Treat the task text as context, '
                 'not broader authorization. Do not commit, push, or merge. Do not use Linear or publish anything. '
-                'Run relevant tests and report what ran. '
-                'Keep the handoff private and omit secrets, personal details, and costs. With no surrounding prose, '
-                'return one JSON object with integer version 1 and outcome completed with evidence or blocked with '
-                'reason. Do not include peer.\n\n' + event['text'])
+                'Run relevant tests and report what ran. Keep the handoff private. Do not include peer.\n'
+                + CONTRACT.replace(' Optionally include peer, a UUID key from peers.', '')
+                + '\n\n' + event['text'])
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 trajectory = Path(tmp) / 'result.json'
                 active()
