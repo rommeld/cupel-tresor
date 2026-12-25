@@ -1,1 +1,11 @@
 /target
+.cupel/
+.env
+.env.*
+bridge.json
+*.sqlite3*
+*.pem
+*.key
+*.jsonl
+*.patch
+/private/
