@@ -129,6 +129,32 @@ def status(shift):
         print()
 
 
+def display_path(path):
+    return ''.join(c if c.isprintable() and c != '\\' else repr(c)[1:-1] for c in str(path))
+
+
+def inspect(shift, reference):
+    issue = shift.board.resolve(reference)
+    scopes = shift.board.scopes()
+    if issue not in scopes:
+        raise WorkerError('Select a local task.')
+    cards = shift.board.read()
+    card = cards[issue]
+    print(card['identifier'], card['state'])
+    print('Paths:', ', '.join(map(display_path, scopes[issue])))
+    print('Dependencies:', ', '.join(cards[dep]['identifier'] for dep in card['blockers']) or 'none')
+    latest = shift.latest(issue)
+    print('Latest outcome:', latest['outcome'] if latest else 'none')
+    run = next((row for row in shift.claims.active() if row['issue'] == issue), None) or latest
+    print('Run:', run['run'] if run else 'none')
+    if run:
+        path = Path('worktrees') / run['run']
+        state = 'present' if (shift.root / path).is_dir() else 'missing'
+        print(f'Worktree: tresor-local/{display_path(path)} (under Git common directory; {state})')
+    else:
+        print('Worktree: none')
+
+
 def operate(args):
     from local_board import LocalBoard
 
@@ -149,6 +175,8 @@ def operate(args):
             print(shift.preview())
         case 'status':
             status(shift)
+        case 'inspect':
+            inspect(shift, args.reference)
         case 'pause':
             shift.pause.touch()
             print('Paused.')
@@ -191,9 +219,9 @@ def main(argv=None):
     add.add_argument('title')
     add.add_argument('--path', action='append', required=True)
     add.add_argument('--after', action='append', default=[])
-    for name in ('preview', 'status', 'pause', 'resume', 'retry', 'accept', 'run', 'watch'):
+    for name in ('preview', 'status', 'inspect', 'pause', 'resume', 'retry', 'accept', 'run', 'watch'):
         command = commands.add_parser(name)
-        if name in ('retry', 'accept'):
+        if name in ('inspect', 'retry', 'accept'):
             command.add_argument('reference')
         if name in ('run', 'watch'):
             command.add_argument('--trust-local', action='store_true', required=True,
