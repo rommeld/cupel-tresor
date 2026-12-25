@@ -89,8 +89,14 @@ class Reporter:
             if strict:
                 raise WorkerError('Report target is outside the approved goal.')
             return
-        self.store.save('INSERT OR IGNORE INTO factory_report(project,issue,key,body) VALUES(?,?,?,?)',
-                        self.project, issue, f'status:{self.project}:{issue}:{key}', body)
+        try:
+            owner, error = self._owner(issue), None
+        except Exception as failure:
+            owner, error = None, failure
+        self.store.save('INSERT OR IGNORE INTO factory_report(project,issue,key,body,owner) VALUES(?,?,?,?,?)',
+                        self.project, issue, f'status:{self.project}:{issue}:{key}', body, owner)
+        if strict and error is not None:
+            raise error
 
     def post(self, issue, body, key):
         self._enqueue(issue, body, key, strict=True)
@@ -108,6 +114,10 @@ class Reporter:
             failed, first_error = set(), None
             for row in rows:
                 target = row['issue']
+                if row['owner'] is None:
+                    if first_error is None and (issue is None or target == issue):
+                        first_error = WorkerError('Pending report has no original owner snapshot.')
+                    continue
                 if target in failed:
                     continue
                 try:
@@ -119,19 +129,17 @@ class Reporter:
             if strict and first_error is not None:
                 raise first_error
 
-    def _deliver(self, row):
-        issue = row['issue']
+    def _owner(self, issue):
         if issue not in self.allowed or getattr(self.board, 'project', self.project) != self.project:
             raise WorkerError('Pending report requires its original issue allowlist.')
         card = self.board.read().get(issue)
         if not card or card['state'] in ('Canceled', 'Duplicate'):
             raise WorkerError('Pending report target is no longer available.')
-        owner = json.dumps([card['assignee'], card['delegate']])
-        self.store.save('UPDATE factory_report SET owner=? WHERE key=? AND owner IS NULL', owner, row['key'])
-        current = self.store.one('SELECT owner FROM factory_report WHERE key=?', row['key'])
-        if current is None:
-            return
-        if current['owner'] != owner:
+        return json.dumps([card['assignee'], card['delegate']])
+
+    def _deliver(self, row):
+        issue = row['issue']
+        if row['owner'] != self._owner(issue):
             raise WorkerError('Pending report target was reassigned.')
         self.board.comment(issue, row['body'], row['key'])
         self.store.save('DELETE FROM factory_report WHERE seq=? AND key=?', row['seq'], row['key'])
