@@ -21,6 +21,29 @@ if os.name == 'posix':
 CLI = Path(__file__).with_name('local.py').resolve()
 PRIVATE = 'Fixture private task description'
 ANSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
+GUARD_STATE = '''
+import os, runpy, sys
+
+def check(path):
+    if not isinstance(path, int) and 'tresor-local' in os.fsdecode(path):
+        raise RuntimeError('Demo accessed local state')
+
+def guard(event, args):
+    if event in ('open', 'sqlite3.connect') and isinstance(args[0], (bytes, str)):
+        check(args[0])
+
+def checked(operation):
+    def call(path, *args, **kwargs):
+        check(path)
+        return operation(path, *args, **kwargs)
+    return call
+
+sys.addaudithook(guard)
+os.stat, os.lstat = checked(os.stat), checked(os.lstat)
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
 
 
 @unittest.skipUnless(os.name == 'posix', 'Unix terminal required')
@@ -60,7 +83,7 @@ class FloorTerminalTest(unittest.TestCase):
         self.assertFalse(list((self.state / 'worktrees').glob('*')))
 
     @contextmanager
-    def terminal(self, *args):
+    def terminal(self, *args, guard_state=False):
         try:
             master, slave = pty.openpty()
         except OSError as error:
@@ -72,7 +95,10 @@ class FloorTerminalTest(unittest.TestCase):
             settings = termios.tcgetattr(slave)
             output = bytearray()
             cursor = 0
-            with subprocess.Popen(self.cli('tui', *args), cwd=self.repo, env=self.env,
+            command = self.cli('tui', *args)
+            if guard_state:
+                command = (command[0], '-c', GUARD_STATE, *command[1:])
+            with subprocess.Popen(command, cwd=self.repo, env=self.env,
                                   stdin=slave, stdout=slave, stderr=slave) as child:
                 def read_until(pattern):
                     nonlocal cursor
@@ -141,8 +167,18 @@ class FloorTerminalTest(unittest.TestCase):
             until(rb'\bDEMO\b')
             key(b'p')
             until(rb'Pause control unavailable')
-            key(b'yq')
+            key(b'yd')
+            until(rb'\bLOCAL\b(?!-)')
+            key(b'q')
         self.assertFalse(list(self.state.glob('*.paused')))
+        self.assert_idle(before)
+
+    def test_terminal_demo_starts_without_opening_state(self):
+        before = self.queue()
+        with self.terminal('--demo', guard_state=True) as (until, key):
+            until(rb'CUPEL TRESOR')
+            until(rb'\bDEMO\b')
+            key(b'q')
         self.assert_idle(before)
 
     def test_non_tty_stays_read_only(self):
