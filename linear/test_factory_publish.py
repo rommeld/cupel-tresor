@@ -3,8 +3,9 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from uuid import uuid4
 
-from factory_publish import promote
+from factory_publish import INSPECTION, promote, recover_notices, uncertain
 from linear_agent import Store
 from linear_agent_worker import Publisher, Stopped, WorkerError
 
@@ -78,6 +79,8 @@ class FixturePublisher(Publisher):
                 return self.commit
             case ('pilot-fork/source', '/git/refs'):
                 self.ref = (body['ref'].removeprefix('refs/heads/'), body['sha'])
+                if self.lose == 'ref':
+                    raise TimeoutError
                 return {}
             case ('pilot-fork/source', value) if self.ref and value == f'/git/ref/heads/{self.ref[0]}':
                 return {'object': {'sha': self.ref[1]}}
@@ -99,14 +102,20 @@ class FixtureBoard:
     project = 'project'
     state = 'In Review'
     lose = False
+    unavailable = False
 
     def __init__(self):
+        self.issue = str(uuid4())
         self.comments = []
 
     def read(self):
-        return {'issue': {'state': self.state}}
+        return {self.issue: {'state': self.state}}
 
     def comment(self, issue, body, key):
+        if self.unavailable:
+            raise TimeoutError
+        if any(previous == key for _, _, previous in self.comments):
+            return
         self.comments.append((issue, body, key))
         if self.lose:
             raise TimeoutError
@@ -122,15 +131,17 @@ class PromotionTest(unittest.TestCase):
 
     def promote(self, authorize=None, *, run='run', artifact=ARTIFACT):
         if authorize is None:
-            authorize = lambda: self.publisher.events.append('authorize')
+            def authorize():
+                self.publisher.events.append('authorize')
+                return True
         return promote(self.store, self.board, self.publisher, dict(github=UPSTREAM, fork=FORK, branch='main'),
-                       'project', 'issue', run, BASE, [('script', '100755', b'\x00\xff\r\n'),
-                                                      ('discard', '100644', None)], artifact,
+                       self.board.project, self.board.issue, run, BASE,
+                       [('script', '100755', b'\x00\xff\r\n'), ('discard', '100644', None)], artifact,
                        lambda: self.stopped, authorize)
 
     def test_exact_draft_head_and_comment_are_bound_and_completed_replay_is_read_only(self):
         self.assertEqual(self.promote(), URL)
-        self.assertEqual(self.publisher.events[:3], ['base', 'authorize', '/git/blobs'])
+        self.assertEqual(self.publisher.events[:4], ['base', 'authorize', 'base', '/git/blobs'])
         self.assertEqual([(target, route) for target, route, _ in self.publisher.writes],
                          [(FORK, '/git/blobs'), (FORK, '/git/trees'), (FORK, '/git/commits'),
                           (FORK, '/git/refs'), (UPSTREAM, '/pulls')])
@@ -141,13 +152,23 @@ class PromotionTest(unittest.TestCase):
                          ('100755', b'\x00\xff\r\n'))
         self.assertEqual(self.publisher.ref[1], HEAD)
         self.assertIs(self.publisher.pr['draft'], True)
-        self.assertEqual(self.board.comments, [('issue', f'Draft PR: {URL}\nArtifact: `{ARTIFACT}`\nExact head: `{HEAD}`',
-                                                'status:project:issue:run:promotion')])
+        self.assertEqual(self.board.comments, [(
+            self.board.issue, f'Draft PR: {URL}\nExact head: `{HEAD}`\nVerification: review and required checks passed.',
+            f'status:project:{self.board.issue}:run:promotion')])
+        self.assertEqual(uncertain(self.store, self.board.project), set())
         self.assertEqual(self.board.state, 'In Review')
         self.store = Store(self.store.path)
         self.assertEqual(self.promote(), URL)
+        with self.assertRaisesRegex(WorkerError, 'authorization'):
+            self.promote(lambda: False)
+        self.publisher.pr['head']['sha'] = '0' * 40
+        with self.assertRaisesRegex(WorkerError, 'draft does not match'):
+            self.promote()
         with self.assertRaisesRegex(WorkerError, 'already bound'):
             self.promote(run='other')
+        self.board.issue = str(uuid4())
+        with self.assertRaisesRegex(WorkerError, 'already bound'):
+            self.promote()
         self.assertEqual((len(self.publisher.writes), len(self.board.comments)), (5, 1))
 
     def test_moved_base_revocation_and_non_review_do_not_reserve_or_write(self):
@@ -155,28 +176,39 @@ class PromotionTest(unittest.TestCase):
         with self.assertRaisesRegex(WorkerError, 'no longer matches'):
             self.promote(lambda: self.fail('Should not authorize a stale base.'))
         self.publisher.base = BASE
-        with self.assertRaisesRegex(WorkerError, 'authorization'):
-            self.promote(lambda: False)
+        for answer in (False, None):
+            with self.assertRaisesRegex(WorkerError, 'authorization'):
+                self.promote(lambda: answer)
         self.board.state = 'In Progress'
         with self.assertRaisesRegex(WorkerError, 'In Review'):
             self.promote()
         self.assertEqual((self.publisher.writes, self.board.comments), ([], []))
         self.assertIsNone(self.store.one('SELECT * FROM factory_promotion'))
 
-    def test_lost_draft_or_comment_response_blocks_replay_across_restart(self):
-        for stage in ('draft', 'comment'):
+    def test_lost_response_blocks_replay_and_recovers_notice_across_restart(self):
+        for stage in ('ref', 'draft', 'comment'):
             with self.subTest(stage=stage):
+                self.board = FixtureBoard()
+                self.publisher = FixturePublisher()
                 artifact = f'{ARTIFACT}-{stage}'
                 self.publisher.lose = stage
                 self.board.lose = stage == 'comment'
+                self.board.unavailable = stage != 'comment'
                 with self.assertRaises(WorkerError):
                     self.promote(run=stage, artifact=artifact)
-                self.assertIsNotNone(self.publisher.pr)
-                self.assertEqual(len(self.board.comments), int(stage == 'comment'))
+                self.assertEqual(self.publisher.pr is not None, stage != 'ref')
+                self.assertEqual(len(self.board.comments), 2 if stage == 'comment' else 0)
                 self.store = Store(self.store.path)
                 row = self.store.one('SELECT ref,head,tree,url,complete FROM factory_promotion WHERE run=?', stage)
                 self.assertEqual((row['ref'], row['head'], row['tree'], row['url'], row['complete']),
                                  (*self.publisher.ref, TREE, URL if stage == 'comment' else None, 0))
+                self.assertIn(self.board.issue, uncertain(self.store, self.board.project))
+                self.assertEqual(uncertain(self.store, 'other-project'), set())
+                self.board.unavailable = self.board.lose = False
+                for _ in range(2):
+                    recover_notices(self.store, self.board, self.board.project)
+                self.assertEqual([body for _, body, key in self.board.comments if key.endswith(':inspection')],
+                                 [INSPECTION])
                 counts = len(self.publisher.writes), len(self.board.comments)
                 with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
                     self.promote(run=stage, artifact=artifact)
@@ -185,10 +217,11 @@ class PromotionTest(unittest.TestCase):
     def test_tree_or_draft_mismatch_never_reports_success(self):
         for kind in ('tree', 'head'):
             with self.subTest(kind=kind):
+                self.board = FixtureBoard()
                 self.publisher.mismatch = kind
                 with self.assertRaisesRegex(WorkerError, 'differs from the exact artifact|draft does not match'):
                     self.promote(run=kind, artifact=kind)
-                self.assertEqual(self.board.comments, [])
+                self.assertEqual([body for _, body, _ in self.board.comments], [INSPECTION])
                 self.assertEqual(self.publisher.pr is not None, kind == 'head')
 
     def test_cancellation_after_first_write_leaves_unresolved_intent(self):
@@ -199,7 +232,7 @@ class PromotionTest(unittest.TestCase):
         with self.assertRaises(Stopped):
             self.promote()
         self.assertEqual([path for _, path, _ in self.publisher.writes], ['/git/blobs'])
-        self.assertEqual(self.board.comments, [])
+        self.assertEqual([body for _, body, _ in self.board.comments], [INSPECTION])
         self.stopped = False
         with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
             self.promote()
@@ -213,9 +246,53 @@ class PromotionTest(unittest.TestCase):
             self.promote()
         self.assertIsNone(self.publisher.ref)
         self.assertIsNone(self.publisher.pr)
-        self.assertEqual(self.board.comments, [])
+        self.assertEqual([body for _, body, _ in self.board.comments], [INSPECTION])
         with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
             self.promote()
+
+    def test_revocation_between_first_write_and_draft_stops_publication(self):
+        for last_write, has_ref in (('/git/blobs', False), ('/git/refs', True)):
+            with self.subTest(last_write=last_write):
+                self.publisher = FixturePublisher()
+                self.board = FixtureBoard()
+
+                def authorize():
+                    return all(route != last_write for _, route, _ in self.publisher.writes)
+
+                with self.assertRaisesRegex(WorkerError, 'authorization'):
+                    self.promote(authorize, run=last_write, artifact=f'fixture-{has_ref}')
+                self.assertEqual(self.publisher.ref is not None, has_ref)
+                self.assertIsNone(self.publisher.pr)
+
+    def test_moved_base_or_fork_ref_during_final_authorization_prevents_draft(self):
+        for moved, message in (('base', 'no longer matches'), ('ref', 'new fork ref does not match')):
+            with self.subTest(moved=moved):
+                self.publisher = FixturePublisher()
+                self.board = FixtureBoard()
+
+                def authorize():
+                    if self.publisher.ref:
+                        if moved == 'base':
+                            self.publisher.base = '0' * 40
+                        else:
+                            self.publisher.ref = (self.publisher.ref[0], '0' * 40)
+                    return True
+
+                with self.assertRaisesRegex(WorkerError, message):
+                    self.promote(authorize, run=moved, artifact=f'fixture-{moved}')
+                self.assertIsNone(self.publisher.pr)
+                self.assertIn(self.board.issue, uncertain(self.store, self.board.project))
+
+    def test_lost_draft_blocks_a_different_run_on_the_same_issue(self):
+        self.publisher.lose = 'draft'
+        with self.assertRaises(WorkerError):
+            self.promote()
+        self.store = Store(self.store.path)
+        self.publisher.lose = None
+        writes = len(self.publisher.writes)
+        with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
+            self.promote(run='alternate', artifact='other-artifact')
+        self.assertEqual(len(self.publisher.writes), writes)
 
 
 if __name__ == '__main__':

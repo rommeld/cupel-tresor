@@ -343,7 +343,9 @@ class Shift:
         def stopped():
             return self.pause.exists() or cancelled()
 
-        def authorize():
+        def approved():
+            if stopped():
+                raise Stopped
             cards = self.board.read()
             self.discover(cards)
             card = cards.get(issue)
@@ -352,15 +354,21 @@ class Shift:
                     or issue in self.finals.pending() | self.finals.conflicts()
                     or fingerprint(card | {'delegate': None}) != row['fingerprint']
                     or any(cards.get(i, {}).get('state') != 'Done' for i in card['blockers'])
-                    or not delegated(issue)):
+                    or delegated(issue) is not True):
                 raise WorkerError('The run is no longer authorized for this issue.')
-            return True
+            return tuple(self.scopes[issue])
 
-        authorize()
+        scope = approved()
         revision, changes, artifact = load(self.root, run, project, issue, self.repo, self.checks)
         if (artifact != row['artifact'] or revision != row['revision'] or runner.revision(repo) != revision
-                or not all(any(contains(p, name) for p in self.scopes[issue]) for name, _, _ in changes)):
+                or not all(any(contains(p, name) for p in scope) for name, _, _ in changes)):
             raise WorkerError('The reviewed change is stale or outside the current scope.')
+
+        def authorize():
+            if approved() != scope or runner.revision(repo) != revision:
+                raise WorkerError('The reviewed change is stale or outside the current scope.')
+            return True
+
         return promote(store, self.board, runner.publisher, repo, project, issue, run, revision, changes,
                        artifact, stopped, authorize)
 
