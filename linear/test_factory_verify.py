@@ -62,6 +62,8 @@ elif command == 'retry' and log.read_text().count('retry') == 1:
     sys.exit(17)
 elif command == 'fail':
     sys.exit(17)
+elif command == 'infra':
+    sys.exit(125)
 else:
     assert rest == ['synthetic argument; not a shell command']
 '''
@@ -134,6 +136,27 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(set(publisher.blobs.values()), {b'updated\xff', b'\0binary'})
         self.assertEqual(len(attempts), 2)
 
+    def test_infrastructure_or_bad_review_does_not_spend_a_repair(self):
+        board = DemoBoard()
+        goal, issue = board.add('Goal'), board.add('Check')
+        claims = Claims(Store(self.root / 'db'), 'project')
+
+        async def propose(*args, **kwargs):
+            return self.changes, self.review
+
+        runner = SimpleNamespace(propose=propose, repos={'team/code': self.repo}, revision=lambda _: self.revision)
+        self.settings['commands'] = [['infra'], ['later']]
+        shift = Shift(board, claims, runner, self.root, dict(goal=goal, repository='team/code', mode='patch',
+                      tasks={issue: ['.']}, repairs=1, turn_limit=10, verify=self.settings))
+        for attempt, review in enumerate((self.review, None, ReviewResult('VERDICT: PASS\nEvidence:')), 1):
+            with self.subTest(attempt=attempt), patch.object(self, 'review', review):
+                board.cards[issue]['state'] = 'Todo'
+                asyncio.run(shift.run())
+                self.assertEqual(claims.spent(), 2 * attempt)
+                self.assertEqual(board.cards[issue]['state'], 'Backlog')
+                self.assertEqual(shift.latest(issue)['outcome'], 'failed')
+        self.assertEqual(self.log.read_text().splitlines(), ['infra', 'cleanup'])
+
     def test_roundtrip_is_bound_to_run_context_policy_and_exact_changes(self):
         artifact = self.verify()
         self.assertRegex(artifact, r'^[0-9a-f]{64}$')
@@ -175,6 +198,13 @@ class VerifyTest(unittest.TestCase):
                     self.verify(lambda: cancel and self.log.exists() and 'wait\n' in self.log.read_text())
                 with self.assertRaises(WorkerError):
                     load(self.root, *self.identity, self.settings)
+                path, = (self.root / 'verified').glob('*.checks')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+                checks = json.loads(path.read_bytes())['checks']
+                self.assertEqual(checks[0]['exit'], 17 if command == 'fail' else None)
+                self.assertEqual(checks[0]['timed_out'], command == 'wait' and not cancel)
+                self.assertEqual(checks[1], {'argv': ['later'], 'skipped': True})
+                path.unlink()
                 actions = self.log.read_text().splitlines() if self.log.exists() else []
                 if command == 'fail':
                     self.assertEqual(actions, ['fail', 'cleanup'])

@@ -388,5 +388,6 @@ class Runner:
             checkout.mkdir()
             await asyncio.to_thread(snapshot, repo["mirror"], revision, checkout)
             state = self.root / "transcripts" / event["session"]
-            answer = await self._turn(checkout, state, event["text"], cancelled, session=session, remember=remember)
+            answer = await self._turn(checkout, state, event["text"], cancelled, session=session, remember=remember,
+                                      untruncated=event.get("untruncated") is True)
             return answer, None
