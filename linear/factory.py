@@ -76,25 +76,65 @@ class Reporter:
         self.board, self.store, self.project = board, claims.store, claims.project
         self.allowed = set(allowed)
         self.lock = threading.Lock()
-        self.store.save('''CREATE TABLE IF NOT EXISTS factory_report (
-            seq INTEGER PRIMARY KEY, project TEXT NOT NULL, issue TEXT NOT NULL,
-            key TEXT NOT NULL UNIQUE, body TEXT NOT NULL)''')
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''CREATE TABLE IF NOT EXISTS factory_report (
+                seq INTEGER PRIMARY KEY, project TEXT NOT NULL, issue TEXT NOT NULL,
+                key TEXT NOT NULL UNIQUE, body TEXT NOT NULL, owner TEXT)''')
+            if 'owner' not in {row['name'] for row in db.execute('PRAGMA table_info(factory_report)')}:
+                db.execute('ALTER TABLE factory_report ADD COLUMN owner TEXT')
 
-    def post(self, issue, body, key):
+    def _enqueue(self, issue, body, key, *, strict):
         if issue not in self.allowed:
-            raise WorkerError('Report target is outside the approved goal.')
+            if strict:
+                raise WorkerError('Report target is outside the approved goal.')
+            return
         self.store.save('INSERT OR IGNORE INTO factory_report(project,issue,key,body) VALUES(?,?,?,?)',
                         self.project, issue, f'status:{self.project}:{issue}:{key}', body)
-        self.flush()
 
-    def flush(self):
+    def post(self, issue, body, key):
+        self._enqueue(issue, body, key, strict=True)
+        self.flush(issue=issue)
+
+    def notify(self, issue, body, key):
+        self._enqueue(issue, body, key, strict=False)
+        self.flush(strict=False)
+
+    def flush(self, *, strict=True, issue=None):
         with self.lock:
-            while row := self.store.one("""SELECT * FROM factory_report WHERE project=? AND key GLOB 'status:*'
-                                          ORDER BY seq LIMIT 1""", self.project):
-                if row['issue'] not in self.allowed:
-                    raise WorkerError('Pending report requires its original issue allowlist.')
-                self.board.comment(row['issue'], row['body'], row['key'])
-                self.store.save('DELETE FROM factory_report WHERE seq=? AND key=?', row['seq'], row['key'])
+            with self.store.db() as db:
+                rows = db.execute("""SELECT * FROM factory_report WHERE project=? AND key GLOB 'status:*'
+                                     ORDER BY seq""", (self.project,)).fetchall()
+            failed, first_error = set(), None
+            for row in rows:
+                target = row['issue']
+                if target in failed:
+                    continue
+                try:
+                    self._deliver(row)
+                except Exception as error:
+                    failed.add(target)
+                    if first_error is None and (issue is None or target == issue):
+                        first_error = error
+            if strict and first_error is not None:
+                raise first_error
+
+    def _deliver(self, row):
+        issue = row['issue']
+        if issue not in self.allowed or getattr(self.board, 'project', self.project) != self.project:
+            raise WorkerError('Pending report requires its original issue allowlist.')
+        card = self.board.read().get(issue)
+        if not card or card['state'] in ('Canceled', 'Duplicate'):
+            raise WorkerError('Pending report target is no longer available.')
+        owner = json.dumps([card['assignee'], card['delegate']])
+        self.store.save('UPDATE factory_report SET owner=? WHERE key=? AND owner IS NULL', owner, row['key'])
+        current = self.store.one('SELECT owner FROM factory_report WHERE key=?', row['key'])
+        if current is None:
+            return
+        if current['owner'] != owner:
+            raise WorkerError('Pending report target was reassigned.')
+        self.board.comment(issue, row['body'], row['key'])
+        self.store.save('DELETE FROM factory_report WHERE seq=? AND key=?', row['seq'], row['key'])
 
     async def deliver(self, report):
         delay = 30
@@ -452,12 +492,16 @@ class Shift:
             raise WorkerError('Lost claim. Inspect before reconciling.')
         if self.pause.exists() or self.closing:
             result, artifact = dict(version=1, outcome='failed', reason='Factory paused.'), None
-        with open(self.root / f'{run}.txt', 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
-            json.dump(result, file)
-        self.claims.store.save('INSERT INTO factory_result VALUES (?,?,?,?,?,?,?,?,?)', self.claims.project,
-                               self.goal, self.repo, issue, run, revision, fingerprint(card), result['outcome'], artifact)
+        path = self.root / f'{run}.txt'
+        try:
+            with open(path, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
+                json.dump(result, file)
+        except FileExistsError:
+            if json.loads(path.read_text()) != result:
+                raise
         target = 'In Review' if result['outcome'] == 'completed' else 'Backlog'
-        self.finals.stage(card, run, target, result['outcome'], result.get('peer'))
+        self.finals.stage(card, run, target, result['outcome'], result.get('peer'),
+                          record=(self.goal, self.repo, revision, artifact))
         self.finals.flush()
 
     async def run(self):
