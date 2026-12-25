@@ -14,7 +14,7 @@ CLI = Path(__file__).with_name('local.py').resolve()
 
 class LocalTest(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=CLI.parent.parent))).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()
         bin_dir = root / 'bin'
         bin_dir.mkdir()
         self.repo = root / 'repo'
@@ -67,7 +67,6 @@ class LocalTest(unittest.TestCase):
             print(f'\\n[read {name}.txt]')
             print(json.dumps({'unrelated': 'tool output'}))
             print(json.dumps(dict(version=1, outcome='completed', evidence=f'Updated {name}')))
-            print('[0 in / 0 out / 0 cached, $0.0000]')
             '''))
         fake.chmod(0o700)
 
@@ -89,8 +88,8 @@ class LocalTest(unittest.TestCase):
         self.local('add', 'Fixture Alpha', '--path', 'alpha.txt')
         self.local('add', 'Fixture Beta', '--path', 'beta.txt')
         preview = self.local('preview').stdout
-        for title in ('Fixture Alpha', 'Fixture Beta'):
-            self.assertIn(title, preview)
+        for issue in ('LOCAL-1', 'LOCAL-2'):
+            self.assertIn(issue, preview)
         self.assertEqual(list(self.calls.iterdir()), [])
 
         run = ('run', '--turn-limit', '2', '--workers', '2')
@@ -104,8 +103,11 @@ class LocalTest(unittest.TestCase):
         calls = {marker.name for marker in self.calls.iterdir()}
         self.assertCountEqual([marker.read_text() for marker in self.calls.iterdir()], ['alpha', 'beta'])
         status = self.local('status').stdout
+        for issue in ('LOCAL-1', 'LOCAL-2'):
+            self.assertTrue(any(issue in line and 'review' in line.lower() for line in status.splitlines()), status)
         for title in ('Fixture Alpha', 'Fixture Beta'):
-            self.assertTrue(any(title in line and 'review' in line.lower() for line in status.splitlines()), status)
+            self.assertNotIn(title, preview)
+            self.assertNotIn(title, status)
 
         self.local('add', 'Fixture Gamma', '--path', 'gamma.txt')
         self.local(*run, '--trust-local')
