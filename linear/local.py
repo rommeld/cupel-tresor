@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
+import time
 from uuid import NAMESPACE_URL, uuid5
 
 from factory import Shift
@@ -129,6 +130,39 @@ def status(shift):
         print()
 
 
+def dashboard(shift):
+    from local_board import STATES
+
+    cards = shift.board.read()
+    shift.discover(cards)
+    tasks = sorted((cards[issue] for issue in shift.scopes),
+                   key=lambda card: int(card['identifier'].removeprefix('LOCAL-')))
+    active = {row['issue']: row for row in shift.claims.active()}
+    counts = {state: 0 for state in sorted(STATES)}
+    for card in tasks:
+        counts[card['state']] += 1
+    print('Paused' if shift.pause.exists() else 'Not paused')
+    print(' | '.join(f'{state}: {count}' for state, count in counts.items()))
+    labels = {}
+    now = time.time()
+    for card in tasks:
+        run = active.get(card['id'])
+        label = '-'
+        if run:
+            if run['expires'] <= now:
+                label = 'Stale'
+            else:
+                label = labels.setdefault(run['worker'], f'Worker-{len(labels) + 1}')
+        print(card['identifier'], card['state'], label)
+    sys.stdout.flush()
+
+
+def watch_status(shift):
+    while True:
+        dashboard(shift)
+        time.sleep(5)
+
+
 def display_path(path):
     return ''.join(c if c.isprintable() and c != '\\' else repr(c)[1:-1] for c in str(path))
 
@@ -174,7 +208,10 @@ def operate(args):
         case 'preview':
             print(shift.preview())
         case 'status':
-            status(shift)
+            if args.watch:
+                watch_status(shift)
+            else:
+                status(shift)
         case 'inspect':
             inspect(shift, args.reference)
         case 'pause':
@@ -221,6 +258,9 @@ def main(argv=None):
     add.add_argument('--after', action='append', default=[])
     for name in ('preview', 'status', 'inspect', 'pause', 'resume', 'retry', 'accept', 'run', 'watch'):
         command = commands.add_parser(name)
+        if name == 'status':
+            command.add_argument('--watch', action='store_true',
+                                 help='Refresh the local dashboard every five seconds until Ctrl+C.')
         if name in ('inspect', 'retry', 'accept'):
             command.add_argument('reference')
         if name in ('run', 'watch'):
