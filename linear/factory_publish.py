@@ -238,6 +238,7 @@ def _promote(store, board, publisher, repo, project, issue, run, revision, chang
         api(fork, '/git/refs', {'ref': f'refs/heads/{ref}', 'sha': head})
         gate()
         require(api(fork, f'/git/ref/heads/{ref}')['object']['sha'] == head, 'The new fork ref does not match the artifact.')
+        base()
         pr = api(upstream, '/pulls', {'title': 'Cupel: promote reviewed artifact', 'draft': True, 'base': branch,
                                      'head': f'{fork.split("/")[0]}:{ref}', 'head_repo': fork.split('/')[1],
                                      'maintainer_can_modify': False})

@@ -251,3 +251,20 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
             await self.run_implement(lambda: self.fail('Authorized with stale checks'))
         self.assertEqual((self.root / 'checks.log').read_text(), 'pass\n')
         self.assertEqual(self.publisher.writes, [])
+
+    async def test_upstream_move_during_final_fork_ref_lookup_prevents_draft(self):
+        api = self.publisher.api
+
+        def advance_upstream(repo, path, token, body=None):
+            response = api(repo, path, token, body)
+            if repo == FORK and path.startswith('/git/ref/heads/') and body is None:
+                self.publisher.base = '0' * 40
+            return response
+
+        with patch.object(self.publisher, 'api', side_effect=advance_upstream):
+            with self.assertRaises(WorkerError) as rejected:
+                await self.run_implement(lambda: True)
+        self.assertEqual(self.publisher.base, '0' * 40)
+        self.assertIsNotNone(self.publisher.ref)
+        self.assertNotIn('/pulls', [path for _, path, _ in self.publisher.writes])
+        self.assertIn('no longer matches the artifact base', str(rejected.exception))
