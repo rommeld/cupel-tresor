@@ -22,6 +22,7 @@ prompt = sys.stdin.read()
 assert not sys.stdin.isatty()
 assert sys.argv[1:3] == ['--plain', '--trajectory'] and len(sys.argv) == 4
 assert 'local implementation worker, not the lead' in prompt
+assert 'Your specialist role is builder. Work only on this approved issue.' in prompt
 assert '["src"]' in prompt and 'Do not commit, push, or merge' in prompt
 assert 'Run relevant tests' in prompt and 'Keep the handoff private' in prompt
 assert 'clarification_required: include question' in prompt and 'failed or verification_failed: include reason' in prompt
@@ -101,11 +102,26 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.runner.cupel = str(binary)
         self.remembered = []
 
-    def task(self, name, *, cancelled=lambda: False):
+    def task(self, name, *, cancelled=lambda: False, **overrides):
         identity = str(uuid.uuid4())
         checkout = self.root / 'worktrees' / identity
         event = dict(session=identity, paths=['src'], text='Approved fixture task:\n' + name)
+        event.update(overrides)
         return checkout, self.runner.run(event, 'local/repo', self.revision, None, self.remembered.append, cancelled)
+
+    async def test_rejects_invalid_specialist_inputs_before_launch(self):
+        for overrides, message in (
+            (dict(role='reviewer'), 'Unknown local specialist role'),
+            (dict(role='triage', paths=['test_fixture.py']), 'requires a sanitized log'),
+            (dict(role='triage', paths=['src/edit'], log='fixture'), 'including a test file'),
+            (dict(role='triage', paths=['.', 'test_fixture.py'], log='fixture'), 'explicit file paths'),
+            (dict(role='triage', paths=['src', 'test_fixture.py'], log='fixture'), 'not directories'),
+        ):
+            with self.subTest(overrides=overrides):
+                _, run = self.task('completed', **overrides)
+                with self.assertRaisesRegex(WorkerError, message):
+                    await run
+        self.assertEqual(self.remembered, [])
 
     async def test_preserves_scoped_changes_and_returns_only_private_handoff(self):
         for outcome, fields in (
@@ -114,7 +130,7 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
             *((outcome, dict(reason='Fixture did not pass.')) for outcome in ('blocked', 'failed', 'verification_failed')),
         ):
             with self.subTest(outcome=outcome):
-                checkout, run = self.task(outcome)
+                checkout, run = self.task(outcome, **({'role': 'builder'} if outcome == 'blocked' else {}))
                 answer, url = await run
                 self.assertEqual(json.loads(answer), dict(version=1, outcome=outcome, **fields))
                 self.assertIsNone(url)
