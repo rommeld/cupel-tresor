@@ -58,14 +58,13 @@ Require `observed` for the session, app acknowledgement, and unchanged assignee.
 
 ## Run a factory shift
 
-Use a private project and an open goal. Workers can read the entire snapshot. Task paths restrict patch output, not reads. Factory reports are moving to status only, with details saved privately under `state`. Before running on live data, verify that your build has this behavior and that pending comments contain only status. Do not share private output or identifiers.
+Use a private project and an open goal. Workers can read the whole snapshot. Factory updates show status only. Find details in `state/RUN_UUID.txt`. Old queued comments stay local. Review plan text before `apply`: it becomes issue content. Ordinary agent sessions still send answers to Linear.
 
-Set `goal_identifier` locally, then generate a starter `factory` section:
+Set `goal_identifier` locally. Review and install the generated `factory` section before previewing.
 
 ```sh
 	config=/srv/cupel/bridge.json
 	python3 linear/linear_agent.py "$config" factory setup "$goal_identifier"
-	# After reviewing and installing the generated factory section:
 	python3 linear/linear_agent.py "$config" factory preview
 	python3 linear/linear_agent.py "$config" factory run
 ```

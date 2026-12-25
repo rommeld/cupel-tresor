@@ -85,6 +85,11 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
             for name, message in zip(('CLAIM', 'PROGRESS', 'HANDOFF'), comments):
                 self.assertIn(name, message)
             self.board.cards[issue]['state'] = 'Done'
+        self.assertNotIn('Check passed in fixture', str(self.board.messages))
+        for event in self.calls:
+            path = self.root / (event['session'] + '.txt')
+            self.assertEqual(path.read_text(), 'Check passed in fixture')
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
         restarted = self.shift(run)
         await restarted.run()
         self.assertEqual(self.claims.spent(), 2)
@@ -108,6 +113,23 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.board.cards[self.a]['state'], 'Backlog')
         self.assertEqual(self.board.cards[self.b]['state'], 'Canceled')
         self.assertNotIn('Late answer', str(self.board.messages))
+        self.assertNotIn('Need a decision on color', str(self.board.messages))
+
+    async def test_claim_and_failure_do_not_publish_paths_or_errors(self):
+        async def run(*args):
+            raise WorkerError('private-fixture-error')
+
+        self.options['tasks'] = {self.a: ['private-fixture-path']}
+        await self.shift(run).run()
+        self.assertIn('BLOCKED', self.board.cards[self.a]['comments'][-1])
+        self.assertNotIn('private-fixture', str(self.board.messages))
+
+    def test_legacy_reports_stay_local_on_upgrade(self):
+        reporter = self.shift(None).reporter
+        self.claims.store.save('INSERT INTO factory_report(project,issue,key,body) VALUES(?,?,?,?)',
+                               self.project, self.a, f'{self.project}:{self.a}:old', 'private-fixture')
+        reporter.post(self.a, 'In review', 'run:handoff')
+        self.assertEqual(self.board.cards[self.a]['comments'], ['In review'])
 
     def test_report_retry_after_restart_never_retargets_or_duplicates_a_comment(self):
         reporter = self.shift(None).reporter
@@ -189,6 +211,7 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
         before = set(self.board.cards)
         await shift.plan()
         self.assertEqual(before, set(self.board.cards))
+        self.assertNotIn('Find the color', str(self.board.messages))
         proposal = next(self.root.glob('*.json'))
         scopes = json.loads(shift.apply(proposal.name))['tasks']
         self.assertEqual(list(scopes.values()), [['src']])
