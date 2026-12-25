@@ -21,12 +21,13 @@ class DistributionTest(unittest.TestCase):
                                        env={'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1',
                                             'GIT_CONFIG_GLOBAL': os.devnull}, stderr=subprocess.PIPE).strip()
 
-    def commit(self, path):
+    def commit(self, path, subject='Fixture subject'):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text('fixture\n')
+        with target.open('a') as file:
+            file.write('fixture\n')
         self.git('add', '--', path)
-        self.git('commit', '-qm', 'Fixture subject', '-m', 'Fixture body')
+        self.git('commit', '-qm', subject, '-m', 'Fixture body')
         return self.git('rev-parse', 'HEAD')[:12]
 
     def cli(self, *args):
@@ -36,22 +37,26 @@ class DistributionTest(unittest.TestCase):
     def test_grouped_merge_free_range_is_private_bounded_and_read_only(self):
         base = self.commit('README.md')
         self.git('checkout', '-qb', 'side')
-        bridge = self.commit('linear/linear_agent.py')
+        bridge = self.commit('linear/linear_agent.py', 'feat(fixture-scope): Fixture subject')
         self.git('checkout', '-q', 'main')
-        floor = self.commit('linear/floor_view.py')
+        floors = [self.commit('linear/floor_view.py', 'Fix Fixture subject') for _ in range(2)]
         self.git('merge', '--no-ff', '-qm', 'Fixture merge', 'side')
         merge = self.git('rev-parse', 'HEAD')[:12]
         before = self.git('status', '--porcelain')
 
-        result = self.cli('--since', base, '--until', 'main', '--limit', '2')
+        result = self.cli('--since', base, '--until', 'main', '--limit', '3')
         self.assertEqual((result.returncode, result.stderr), (0, ''))
-        for value in ('Review commits and diffs', '## Factory floor', floor, '## Linear bridge and worker', bridge):
+        for value in ('Review commits and diffs', '## Factory floor', 'Fixed terminal rendering',
+                      '2 commits', '## Linear bridge and worker', 'Added bridge commands and service behavior', bridge):
             self.assertIn(value, result.stdout)
-        for value in (base, merge, 'Fixture subject', 'Fixture body', 'Fixture Author', 'fixture@example.invalid'):
+        self.assertEqual(result.stdout.count('Fixed terminal rendering'), 1)
+        self.assertEqual(sum(floor in result.stdout for floor in floors), 1)
+        for value in (base, merge, 'Fixture subject', 'Fixture body', 'Fixture Author', 'fixture@example.invalid',
+                      'fixture-scope', 'linear/floor_view.py'):
             self.assertNotIn(value, result.stdout)
         limited = self.cli('--limit', '1')
         self.assertEqual(limited.returncode, 0)
-        self.assertEqual(limited.stdout.count('- Review commit'), 1)
+        self.assertEqual(sum(line.startswith('- ') for line in limited.stdout.splitlines()), 1)
         self.assertIn('Show', limited.stdout)
         self.assertEqual(self.git('status', '--porcelain'), before)
 

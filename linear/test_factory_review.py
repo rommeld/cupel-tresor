@@ -14,14 +14,18 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from linear_agent import Store
+from factory import Shift
+from factory_claims import Claims
+from linear_agent import Bridge, Store
 from linear_agent_worker import ACP, Runner, Stopped, WorkerError
+from test_factory_final import LossyBoard
 from test_factory_publish import FORK, HEAD, UPSTREAM, FixturePublisher
 
 
 MARKER = "SYNTHETIC_REVIEW_MARKER"
 PASS = ("VERDICT: PASS\nEvidence: README.md changes blue to green and becomes executable; "
         f"old.txt is removed and new.bin contains ff 00. {MARKER}")
+REJECT = PASS.replace('VERDICT: PASS', 'VERDICT: REJECT') + '\nCategory: tests'
 
 
 class FixtureWorker:
@@ -55,6 +59,7 @@ class FixtureWorker:
                 result = {"sessionId": identifier}
             elif method == "session/prompt" and params["sessionId"] == identifier:
                 if edit:
+                    self.builder_prompt = params['prompt'][0]['text']
                     (checkout / "README.md").write_bytes(b"green\n")
                     (checkout / "README.md").chmod(0o755)
                     (checkout / "old.txt").unlink()
@@ -147,6 +152,8 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.worker.before, self.worker.after, self.worker.binary),
                          (b"blue\n", b"green\n", b"\xff\0"))
         self.assertIn(self.revision, self.worker.prompt)
+        self.assertIn('You are the code reviewer, not the builder.', self.worker.prompt)
+        self.assertIn('You are the builder.', self.worker.builder_prompt)
         self.assertNotIn(MARKER, f"{review}")
         self.assertEqual(review.evidence, PASS)
         self.assertEqual(self.worker.sessions, ["1", "2"])
@@ -268,3 +275,72 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.publisher.ref)
         self.assertNotIn('/pulls', [path for _, path, _ in self.publisher.writes])
         self.assertIn('no longer matches the artifact base', str(rejected.exception))
+
+    async def test_factory_rejection_delivers_one_fixed_comment_and_reuses_private_evidence(self):
+        board = LossyBoard()
+        board.project = self.workspace
+        goal, issue = board.add('Goal'), board.add('Task')
+        settings = self.repos[UPSTREAM]['verify']
+        options = dict(goal=goal, repository=UPSTREAM, tasks={issue: ['.']}, mode='patch', verify=settings)
+        self.worker.review_answer = REJECT
+        claims = Claims(self.store, self.workspace)
+        shift = Shift(board, claims, self.runner, self.root, options)
+        shift.closing = False
+        with shift.leadership():
+            card = board.read()[issue]
+            run = claims.acquire(issue, 'worker-1', 60)
+            board.transition(issue, 'Todo', 'In Progress')
+            result, artifact = await shift.work(card, board.read(), run, self.revision, 'worker-1')
+            self.assertIsNone(artifact)
+            board.fail = ('comment', issue)
+            shift.finish(card, run, self.revision, result, artifact)
+            self.assertEqual(shift.finals.pending(), {issue})
+        claims = Claims(Store(self.store.path), self.workspace)
+        shift = Shift(board, claims, self.runner, self.root, options)
+        shift.finals.flush()
+        shift.finals.flush()
+        notice = f'Add or update checks that cover the required behavior. See private review for run {run}.'
+        self.assertEqual([msg for msg in board.cards[issue]['comments'] if 'REVIEW CHANGES REQUESTED' in msg],
+                         ['BLOCKED: REVIEW CHANGES REQUESTED: ' + notice])
+        self.assertNotIn('REVIEW CHANGES REQUESTED', str(board.cards[goal]['comments']))
+        self.assertNotIn(MARKER, str(board.messages))
+        self.assertEqual(shift.latest(issue)['outcome'], 'review_rejected')
+        self.assertEqual(board.cards[issue]['state'], 'Backlog')
+        self.assertEqual(json.loads((self.root / f'{run}.txt').read_text())['reason'], REJECT)
+        self.assertEqual(self.publisher.writes, [])
+        self.assertEqual(shift._review_retry(card, '0' * 40), '')
+        board.transition(issue, 'Backlog', 'Todo')
+        with shift.leadership():
+            card = board.read()[issue]
+            retry = claims.acquire(issue, 'worker-1', 60)
+            board.transition(issue, 'Todo', 'In Progress')
+            await shift.work(card, board.read(), retry, self.revision, 'worker-1')
+        self.assertIn(MARKER, self.worker.builder_prompt)
+        self.assertNotIn(MARKER, self.worker.prompt)
+        self.assertNotIn(MARKER, str(board.messages))
+
+    async def test_implement_uses_durable_safe_activity_and_private_retry(self):
+        self.worker.review_answer = REJECT.replace('Category: tests', 'Category: ' + MARKER)
+        session, actor, first = (str(uuid4()) for _ in range(3))
+        activities = {}
+        linear = SimpleNamespace(config={'workspace': self.workspace}, delegated_issue=lambda sid: self.issue,
+                                 delegated=lambda sid, issue: (sid, issue) == (session, self.issue),
+                                 activity=lambda sid, key, kind, body: activities.setdefault(key, (sid, kind, body)))
+        bridge = Bridge(self.store, linear, self.runner, {actor})
+        for key in (first, str(uuid4())):
+            for _ in range(2):
+                self.store.admit(session, 'prompted', actor, f'/implement {UPSTREAM} Update the color', key)
+            row = self.store.one('SELECT * FROM event WHERE key=?', key)
+            await bridge.work_one(row)
+            row = self.store.one('SELECT * FROM event WHERE key=?', key)
+            self.assertEqual(row['kind'], 'error')
+            self.assertIn(f'See private review for run {key}.', row['body'])
+            self.assertIn('Inspect the private review', row['body'])
+            self.assertNotIn(MARKER, row['body'])
+            self.assertNotIn('README.md', row['body'])
+            await bridge.deliver_one(row, False)
+        self.assertEqual(len(activities), 2)
+        self.assertIn(MARKER, (self.root / f'{first}.review').read_text())
+        self.assertIn(MARKER, self.worker.builder_prompt)
+        self.assertNotIn(MARKER, self.worker.prompt)
+        self.assertEqual(self.publisher.writes, [])
