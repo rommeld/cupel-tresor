@@ -53,6 +53,8 @@ else:
     Path('.cupel').mkdir(exist_ok=True)
     Path('src/edit').write_text('fixture change')
     Path('src/new').write_text('fixture new file')
+    assert Path(os.environ['TMPDIR']) == Path(sys.argv[3]).parent
+    subprocess.run([sys.executable, '-m', 'unittest', 'test_fixture'], check=True)
 
 answer = json.dumps(dict(version=1, outcome='completed', evidence='Fixture passed.'))
 if task == 'invalid':
@@ -78,6 +80,8 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         (self.repo / 'src' / 'edit').write_text('original')
         (self.repo / 'keep').write_text('original')
         (self.repo / '.gitignore').write_text('ignored\n')
+        (self.repo / 'test_fixture.py').write_text('import unittest\n\nclass Fixture(unittest.TestCase):\n'
+                                                   '    def test_runs(self):\n        self.assertTrue(True)\n')
         env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
         for args in (['init', '-q'], ['add', '--all'], ['commit', '-qm', 'fixture']):
             subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
@@ -106,6 +110,7 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.remembered[-1], checkout.name)
                 self.assertEqual((checkout / 'src' / 'edit').read_text(), 'fixture change')
                 self.assertEqual((checkout / 'src' / 'new').read_text(), 'fixture new file')
+                self.assertFalse((checkout / '__pycache__').exists())
                 self.assertEqual((self.repo / 'src' / 'edit').read_text(), 'original')
                 self.assertFalse((self.repo / 'src' / 'new').exists())
                 self.assertEqual(list(self.root.iterdir()), [self.root / 'worktrees'])

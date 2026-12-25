@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -106,9 +107,13 @@ def validate(checkout, revision, original, log, scopes):
 
 
 async def turn(binary, checkout, trajectory, prompt, cancelled):
+    scratch = trajectory.parent
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    pytest_cache = shlex.quote(str(scratch / 'pytest-cache'))
+    env.update(PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(scratch), COVERAGE_FILE=str(scratch / '.coverage'),
+               PYTEST_ADDOPTS=f'{env.get("PYTEST_ADDOPTS", "")} -o cache_dir={pytest_cache}')
     launch = asyncio.create_task(asyncio.create_subprocess_exec(
-        binary, '--plain', '--trajectory', str(trajectory), cwd=checkout, start_new_session=True,
-        env={key: value for key, value in os.environ.items() if not key.startswith('GIT_')},
+        binary, '--plain', '--trajectory', str(trajectory), cwd=checkout, start_new_session=True, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL))
     exchange = None
     try:
