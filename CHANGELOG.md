@@ -1,10 +1,11 @@
 # Changelog
 
-Changes merged through `569e4f9`. These entries describe the merged code, not a packaged release.
+Changes merged through `8300404`. These entries describe the merged code, not a packaged release.
 
 ## Local factory
 
 - Open the interactive factory floor with `python3 linear/local.py tui`. Browse and filter tasks, inspect dependencies, and see confirmed worker activity. Pause and resume require confirmation. Use `--demo` to explore without changing the local queue.
+- The factory floor now shows an overhead ASCII scene with raised workstations and animated conveyors. Use `--crew` to opt in to read-only status from local Rex, displayed separately from the local queue. Without available Rex status, the floor shows confirmed local claims instead. Demo crew activity is labeled as simulated.
 - Run a factory in a trusted Git checkout without a Linear connection. The local queue persists across restarts. Inspect tasks and detached worktrees with `inspect`, or monitor the queue with `status --watch`.
 
 ## Linear factory
