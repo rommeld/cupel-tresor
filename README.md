@@ -23,6 +23,10 @@ Use `--repo DIR` before the command to select another checkout. `watch` takes th
 
 Open the factory floor with `python3 linear/local.py tui`; add `--demo` for a simulation or `--crew` to opt in to Rex crew status.
 
+Tasks default to `builder`. For triage, run `python3 linear/local.py add 'Investigate test failure' --role triage --path tests --log FILE`. The log is imported into private local state.
+
+Print a changelog to stdout with `python3 linear/distribution.py [--since REF]`.
+
 See the [operator guide](linear/README.md) to set up the private bridge and run a factory shift.
 
 The bridge and scheduler have local test coverage; the full workflow still needs a supervised live trial.

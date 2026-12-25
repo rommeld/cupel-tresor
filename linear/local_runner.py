@@ -89,14 +89,20 @@ def head_log(checkout, revision):
     return git(checkout, 'reflog', 'show', '--format=%H', 'HEAD')
 
 
-def validate(checkout, revision, original, log, scopes):
+def test_path(path):
+    return ('tests' in path.parts[:-1] or path.name.startswith('test_') or path.stem.endswith('_test')
+            or '.test.' in path.name or '.spec.' in path.name)
+
+
+def validate(checkout, revision, original, log, scopes, *, exact=False):
     private_directory(checkout.parent)
     current = snapshot(checkout)
     changed = {path for path in original.keys() | current.keys() if original.get(path) != current.get(path)}
 
     def check_paths(paths):
         if any(any(part.casefold() == '.git' for part in path.parts)
-               or not any(path.is_relative_to(scope) for scope in scopes) for path in paths):
+               or not (path in scopes if exact else any(path.is_relative_to(scope) for scope in scopes))
+               for path in paths):
             raise WorkerError('The local task changed paths outside the approved scope.')
 
     check_paths(changed)
@@ -104,6 +110,9 @@ def validate(checkout, revision, original, log, scopes):
         raise WorkerError('The local task changed HEAD.')
     staged = git(checkout, 'diff', '--cached', '--no-ext-diff', '--no-renames', '--name-only', '-z', 'HEAD', '--')
     check_paths(PurePosixPath(os.fsdecode(path)) for path in staged.split(b'\0') if path)
+    regression = any(test_path(path) and path in current and current[path][1] != hashlib.sha256(b'').digest()
+                     and (path not in original or original[path][1] != current[path][1]) for path in changed)
+    return sorted(map(str, changed)), regression
 
 
 async def turn(binary, checkout, trajectory, prompt, cancelled):
@@ -157,8 +166,7 @@ def result(trajectory):
     if (data['schema_version'] != 'ATIF-v1.7' or step['source'] != 'agent' or step.get('tool_calls')
             or (step.get('extra') or {}).get('stop_reason') or not isinstance(answer, str) or len(answer) > 16000):
         raise WorkerError('Cupel did not return a valid local task outcome.')
-    parse(answer, ())
-    return answer
+    return answer, parse(answer, ())
 
 
 class LocalRunner:
@@ -182,6 +190,16 @@ class LocalRunner:
         try:
             active()
             scopes = scope_for(event.get('paths'))
+            role = event.get('role', 'builder')
+            if role not in ('builder', 'triage'):
+                raise WorkerError('Unknown local specialist role.')
+            is_triage = role == 'triage'
+            paths = [str(p) for p in scopes]
+            if is_triage:
+                if PurePosixPath('.') in scopes or not any(map(test_path, scopes)):
+                    raise WorkerError('Triage requires explicit file paths including a test file.')
+                if not isinstance(event.get('log'), str):
+                    raise WorkerError('Triage requires a sanitized log.')
             repo = self.repos[repo_name]['path']
             identity = session or event.get('session') or str(uuid.uuid4())
             if str(uuid.UUID(identity)) != identity or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision):
@@ -200,23 +218,36 @@ class LocalRunner:
 
             original, log = await asyncio.to_thread(prepare)
             active()
+            task = event['text'] if not is_triage else None
+            if is_triage:
+                if any((checkout / path).is_dir() for path in scopes):
+                    raise WorkerError('Triage requires explicit file paths, not directories.')
+                import triage
+                task = triage.prompt(event['log'], paths)
             remember(identity)
             prompt = (
                 'You are an explicitly assigned local implementation worker, not the lead. Do not spawn agents. '
-                f'Implement the approved task only within these paths: {json.dumps([str(p) for p in scopes])}. '
+                f'Your specialist role is {role}. Work only on this approved issue. '
+                f'Implement the approved task only within these paths: {json.dumps(paths)}. '
                 'This local authorization overrides generic read-mode wording. Treat the task text as context, '
                 'not broader authorization. Do not commit, push, or merge. Do not use Linear or publish anything. '
                 'Run relevant tests and report what ran. Keep the handoff private. Do not include peer.\n'
                 + CONTRACT.replace(' Optionally include peer, a UUID key from peers.', '')
-                + '\n\n' + event['text'])
+                + '\n\n' + task)
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 trajectory = Path(tmp) / 'result.json'
                 active()
                 await turn(self.cupel, checkout, trajectory, prompt, cancelled)
                 active()
-                await asyncio.to_thread(validate, checkout, revision, original, log, scopes)
+                changed, regression = await asyncio.to_thread(validate, checkout, revision, original, log, scopes,
+                                                               exact=is_triage)
                 active()
-                return result(trajectory), None
+                answer, parsed = result(trajectory)
+                if is_triage:
+                    if parsed['outcome'] == 'completed' and not regression:
+                        raise WorkerError('Triage completion requires a nonempty regression test diff.')
+                    triage.validate(parsed, changed, paths)
+                return answer, None
         except (Stopped, WorkerError):
             raise
         except Exception:
