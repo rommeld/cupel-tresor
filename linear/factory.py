@@ -165,8 +165,7 @@ class Shift:
             return False
         prior = self.latest(card['id'])
         if prior and prior['outcome'] == 'blocked':
-            resolved = getattr(self, 'peer_resolved', None)
-            return resolved is not None and resolved(card, cards)
+            return self.peer_resolved(card, cards)
         if card['id'] not in self.explicit:
             return False
         if not prior:
@@ -192,16 +191,6 @@ class Shift:
     def stopped(self):
         return self.pause.exists() or not self.claims.valid('lead', self.lead)
 
-    def uncertain_publications(self):
-        store, project = self.claims.store, self.claims.project
-        if lookup := getattr(factory_publish, 'uncertain', None):
-            return lookup(store, project)
-        with store.db() as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_promotion'").fetchone():
-                return set()
-            return {row['issue'] for row in db.execute(
-                'SELECT issue FROM factory_promotion WHERE project=? AND complete=0', (project,))}
-
     def valid_prerequisites(self, card, cards):
         try:
             self.prompt(card, cards)
@@ -214,7 +203,7 @@ class Shift:
         self.discover(cards)
         pending_results = self.finals.pending()
         conflicts = self.finals.conflicts()
-        publications = self.uncertain_publications()
+        publications = factory_publish.uncertain(self.claims.store, self.claims.project)
         unsettled = pending_results | conflicts | publications
         active = {r['issue']: r for r in self.claims.active() if r['issue'] not in ('lead', reserved)}
         now = time.time()
@@ -379,8 +368,8 @@ class Shift:
                     if issue in self.finals.conflicts():
                         raise WorkerError('Move the conflicted issue to Backlog before reconciling.')
                     self.board.transition(issue, state, 'Backlog')
-                self.notify(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
-                            run + ':recovery')
+                self.reporter.notify(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
+                                     run + ':recovery')
             self.claims.store.save('INSERT OR IGNORE INTO factory_result VALUES (?,?,?,?,?,?,?,?,?)',
                                    self.claims.project, self.goal, self.repo, issue, run, '',
                                    fingerprint(card) if card else '', 'failed', None)
@@ -535,8 +524,10 @@ class Shift:
             if not open_goal(cards[self.goal]):
                 return 'Goal closed.'
             self.discover(cards)
+            if isinstance(self.board, Board):
+                await self.board_write(factory_publish.recover_notices, self.claims.store, self.board, self.claims.project)
             await self.board_write(self.finals.flush)
-            await asyncio.to_thread(self.flush_reports)
+            await asyncio.to_thread(self.reporter.flush, strict=False)
             jobs = {}
             offline = False
             try:
@@ -665,7 +656,7 @@ class Shift:
                 await self.board_write(self.board.transition, issue, card['state'], 'In Progress')
                 accepted = True
                 body = f'[{worker} · {run} · {stamp()}] CLAIM ({self.mode})'
-                await self.board_write(self.notify, issue, body, run + ':claim')
+                await self.board_write(self.reporter.notify, issue, body, run + ':claim')
                 current = await asyncio.to_thread(self.read_board)
                 if (not self.launchable(current, goal, card, run, scopes[issue], 'In Progress')
                         or not self.claims.spend(self.limit, self.turns)):
@@ -708,23 +699,11 @@ class Shift:
                 except TimeoutError:
                     pass
 
-    def flush_reports(self):
-        try:
-            self.reporter.flush()
-        except (WorkerError, OSError):
-            pass
-
-    def notify(self, issue, body, key):
-        try:
-            getattr(self.reporter, 'notify', self.reporter.post)(issue, body, key)
-        except (WorkerError, OSError):
-            pass
-
     def summarize(self, cards, summary):
         previous = next((msg for msg in reversed(cards[self.goal]['comments']) if msg.startswith('Grandmaster\n')), '')
         body = 'Grandmaster\n\n' + summary
         if previous != body and not self.stopped():
-            self.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
+            self.reporter.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
 
 
 def configured_shift(root, linear):
