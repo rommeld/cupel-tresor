@@ -43,6 +43,8 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         await self.shift().run()
         self.assertEqual(self.board.cards[self.a]['blockers'], [self.b])
         waiting = self.shift().latest(self.a)
+        cards = self.board.read()
+        self.assertFalse(self.shift().peer_resolved(cards[self.a], cards))
 
         self.board.transition(self.b, 'Backlog', 'Todo')
         self.answer('First result.', 'Use mode one.')
@@ -55,6 +57,9 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         await self.shift().run()
         self.board.comment(self.b, 'Apply mode two only to the fixture.', 'fixture-review')
         self.board.transition(self.b, 'In Review', 'Done')
+        cards = self.board.read()
+        self.assertTrue(self.shift().peer_resolved(cards[self.a], cards))
+        self.assertFalse(self.shift(tasks={self.a: ['src']}).peer_resolved(cards[self.a], cards))
         self.board.transition(self.a, 'Backlog', 'Todo')
         self.results[self.a] = dict(outcome='completed', evidence='Applied the resolution.')
         await self.shift().run()
@@ -66,6 +71,18 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('First result.', json.dumps(evidence))
         for private in ('Which fixture mode applies?', 'Replacement result.', 'Use mode two.'):
             self.assertNotIn(private, str(self.board.messages))
+
+    async def test_old_peer_completion_cannot_trigger_another_resume(self):
+        self.board.transition(self.b, 'Backlog', 'Todo')
+        self.answer('Old result.', 'Use mode one.')
+        self.request('Which fixture mode applies?')
+        await self.shift().run()
+        self.board.transition(self.b, 'In Review', 'Done')
+        self.board.transition(self.a, 'Backlog', 'Todo')
+        await self.shift().run()
+        cards = self.board.read()
+        self.assertEqual(cards[self.a]['state'], 'Backlog')
+        self.assertFalse(self.shift().peer_resolved(cards[self.a], cards))
 
     async def test_prerequisite_rejects_changed_scope_and_missing_replacement(self):
         self.board.block(self.a, self.b)
@@ -83,5 +100,8 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
                 shift.prompt(cards[self.a], cards)
         shift = self.shift()
         (self.root / (shift.latest(self.b)['run'] + '.txt')).unlink()
-        with self.assertRaises(WorkerError):
+        with self.assertRaisesRegex(WorkerError, 'Invalid factory handoff'):
+            shift.prompt(cards[self.a], cards)
+        shift.claims.store.save('DROP TABLE factory_handoff_scope')
+        with self.assertRaisesRegex(WorkerError, 'stale factory handoff scope'):
             shift.prompt(cards[self.a], cards)

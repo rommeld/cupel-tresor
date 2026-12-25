@@ -382,7 +382,10 @@ class Shift:
         if not row or row['outcome'] != outcome or row['fingerprint'] not in fingerprints:
             raise WorkerError('Missing or stale factory handoff.')
         run = row['run']
-        scope = self.claims.store.one('SELECT paths FROM factory_handoff_scope WHERE run=?', run)
+        store = self.claims.store
+        scope = (store.one('SELECT paths FROM factory_handoff_scope WHERE run=?', run)
+                 if store.one("SELECT 1 FROM sqlite_master WHERE name='factory_handoff_scope' AND type='table'")
+                 else None)
         if not scope or scope['paths'] != self._handoff_scope(issue) or not row['revision']:
             raise WorkerError('Missing or stale factory handoff scope.')
         try:
@@ -414,9 +417,36 @@ class Shift:
             requests.append(dict(issue=issue, run=row['run'], question=result['reason']))
         return requests
 
+    def peer_resolved(self, card, cards):
+        issue = card['id']
+        if card['state'] != 'Backlog' or issue not in self.scopes or cards.get(issue) != card:
+            return False
+        request = self.latest(issue)
+        if not request or request['outcome'] != 'blocked':
+            return False
+        unsettled = self.finals.pending() | self.finals.conflicts()
+        if issue in unsettled:
+            return False
+        for peer in (set(card['blockers']) & self.scopes.keys()) - unsettled - {issue}:
+            helper = cards.get(peer)
+            if not helper or helper['state'] != 'Done':
+                continue
+            resolved = self.latest(peer)
+            try:
+                self._handoff(request, card, 'blocked', peer)
+                self._handoff(resolved, helper, 'completed')
+            except WorkerError:
+                continue
+            # A fresh request cannot retry against evidence already available to that run.
+            newer = self.claims.store.one('''SELECT 1 FROM factory_result AS answer, factory_result AS request
+                WHERE answer.run=? AND request.run=? AND answer.rowid > request.rowid''',
+                resolved['run'], request['run'])
+            if newer:
+                return True
+        return False
+
     def prompt(self, card, cards):
         issue_id = card['id']
-        self._record_handoff_scope(issue_id)
         unsettled = self.finals.pending() | self.finals.conflicts()
         prerequisites = []
         for issue in sorted(set(card['blockers']) & self.scopes.keys()):
@@ -433,6 +463,8 @@ class Shift:
             card = card | {'repair': 'Previous patch did not pass verification. Recheck the requested behavior.'}
         requests = self._peer_requests(cards, issue_id, unsettled)
         data = context_json(card, self.scopes[issue_id], peers, prerequisites, peer_requests=requests)
+        if cards[issue_id]['state'] == 'In Progress':
+            self._record_handoff_scope(issue_id)
         action = 'Make the smallest edit inside paths.' if self.mode == 'patch' else 'Investigate without edits. ' + CONTRACT
         return (f"You are a Cupel worker for {card['identifier']}. {action} "
                 'Keep text short. Avoid comments and new Markdown files. Never share personal data or secrets. '
