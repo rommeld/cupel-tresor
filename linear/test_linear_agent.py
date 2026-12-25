@@ -401,12 +401,12 @@ class Inference(BaseHTTPRequestHandler):
             self.server.waiting.set()
             self.server.release.wait(10)
             return
-        if user[-1] == "Update the color" and not tool:
+        if user[-1].endswith('\n\nUpdate the color') and not tool:
             patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-color: blue\n+color: green\n*** End Patch"
             delta = {"tool_calls": [{"index": 0, "id": "edit", "type": "function",
                 "function": {"name": "apply_patch", "arguments": json.dumps({"input": patch})}}]}
             finish = "tool_calls"
-        elif user[-1] == "Update the color":
+        elif user[-1].endswith('\n\nUpdate the color'):
             if self.server.revoke_edit:
                 self.server.edit_ready.set()
                 self.server.edit_release.wait(10)
