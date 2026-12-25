@@ -46,6 +46,7 @@ class LocalTest(unittest.TestCase):
             marker = root / 'calls' / cwd.name
             marker.touch(exist_ok=False)
             assert '--plain' in sys.argv[1:]
+            trajectory = Path(sys.argv[sys.argv.index('--trajectory') + 1])
             assert cwd.parent == root / 'repo/.git/tresor-local/worktrees', cwd
             assert str(uuid.UUID(cwd.name)) == cwd.name
             assert subprocess.run(['git', 'symbolic-ref', '-q', 'HEAD']).returncode == 1
@@ -65,8 +66,18 @@ class LocalTest(unittest.TestCase):
             print('cupel - fixture (fixture)')
             print(f"tools: read, grep, apply_patch, bash, jobs | cwd: {cwd} | 'exit' to quit\\n")
             print(f'\\n[read {name}.txt]')
-            print(json.dumps({'unrelated': 'tool output'}))
-            print(json.dumps(dict(version=1, outcome='completed', evidence=f'Updated {name}')))
+            chatter = json.dumps({'unrelated': 'tool output'})
+            print(chatter)
+            answer = json.dumps(dict(version=1, outcome='completed', evidence=f'Updated {name}'))
+            with trajectory.open('x') as file:
+                json.dump(dict(schema_version='ATIF-v1.7', session_id=cwd.name,
+                               agent=dict(name='cupel', version='fixture', model_name='fixture'), steps=[
+                    dict(step_id=1, source='user', message=prompt),
+                    dict(step_id=2, source='agent', message='',
+                         tool_calls=[dict(tool_call_id='read', function_name='read', arguments=dict(path=f'{name}.txt'))],
+                         observation=dict(results=[dict(source_call_id='read', content=chatter)])),
+                    dict(step_id=3, source='agent', message=answer),
+                ]), file)
             '''))
         fake.chmod(0o700)
 
