@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -535,6 +535,57 @@ def credential(config, key):
     return token
 
 
+def factory_preview(root, config):
+    from factory import operate
+
+    path = root / 'bridge.sqlite3'
+    if not path.is_file():
+        raise WorkerError('Preview requires initialized state.')
+
+    def checkpoint():
+        # An immutable SQLite reader cannot create sidecars, but does not read the WAL.
+        for suffix in ('-wal', '-journal'):
+            try:
+                if path.with_name(path.name + suffix).stat().st_size:
+                    raise WorkerError('Preview requires a checkpointed database; retry when the writer is idle.')
+            except FileNotFoundError:
+                pass
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    class Snapshot(Store):
+        def __init__(self, db):
+            self.connection = db
+
+        @contextmanager
+        def db(self):
+            with self.connection as db:
+                yield db
+
+    class PreviewLinear(Linear):
+        def token(self):
+            return token['access_token']
+
+    with closing(sqlite3.connect(':memory:')) as snapshot:
+        snapshot.row_factory = sqlite3.Row
+        snapshot.execute('PRAGMA temp_store=MEMORY')
+        before = checkpoint()
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as source:
+            source.backup(snapshot)
+        if before != checkpoint():
+            raise WorkerError('State changed while taking the preview snapshot; retry.')
+        store = Snapshot(snapshot)
+        installation = store.one('SELECT workspace, token FROM installation WHERE singleton=1')
+        if not installation or installation['workspace'] != config['workspace']:
+            raise WorkerError('Preview requires an installation for the configured workspace.')
+        store.bind_workspace(config['workspace'])
+        token = json.loads(installation['token'])
+        if not token.get('access_token') or not token.get('expires', 0) > time.time() + 60:
+            raise WorkerError('Preview needs a current access token; run a normal authenticated operation first. '
+                              'Preview exits without refreshing it.')
+        return operate(root, PreviewLinear(store, config, None), 'preview', None, make_runner)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
@@ -550,15 +601,27 @@ def main():
     os.umask(0o077)
     config = json.loads(args.config.read_text())
     root = Path(config["state"]).resolve()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    preview = args.command == 'factory' and args.action in (None, 'preview')
+    if preview and not root.is_dir():
+        parser.exit(1, 'Factory: Preview requires initialized state.\n')
+    if not preview:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         parser.error("state must be an operator-owned directory with mode 0700")
-    store = Store(root / "bridge.sqlite3")
     redirect = urllib.parse.urlsplit(config["redirect_uri"])
     if (redirect.scheme != "https" or not redirect.hostname or redirect.username is not None or
             redirect.path != "/linear/oauth/callback" or redirect.query or redirect.fragment):
         parser.error("redirect_uri must be the public HTTPS /linear/oauth/callback URL")
     config["workspace"] = identifier(config["workspace"])
+    if preview:
+        try:
+            print(factory_preview(root, config))
+        except WorkerError as error:
+            parser.exit(1, f'Factory: {error}\n')
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            parser.exit(1, 'Factory: Preview could not read initialized state or configuration.\n')
+        return
+    store = Store(root / "bridge.sqlite3")
     linear = Linear(store, config, credential(config, "linear_client_secret_file"))
     if args.command == "authorize":
         print(linear.authorize())
