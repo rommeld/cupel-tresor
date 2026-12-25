@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
 
 from factory import Shift
@@ -11,13 +13,13 @@ from linear_agent_worker import WorkerError
 from local_board import LocalBoard
 
 
-class LocalBoardTest(unittest.TestCase):
+class LocalBoardTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.store = Store(self.root / 'state.db')
         self.board = LocalBoard(self.store, 'demo')
 
-    def test_restart_preserves_board_and_shift_queue(self):
+    async def test_restart_preserves_board_and_shift_queue(self):
         first = self.board.add('Check overview', ['overview'])
         second = self.board.add('Check details', ['docs/details'], [first])
         self.board.transition(first, 'Todo', 'Done')
@@ -36,9 +38,41 @@ class LocalBoardTest(unittest.TestCase):
         self.assertEqual(board.scopes(), {first: ['overview'], second: ['docs/details']})
         self.assertEqual(board.resolve(cards[second]['identifier'].lower()), second)
         self.assertEqual(board.resolve(first), first)
-        shift = Shift(board, Claims(board.store, board.project), None, self.root,
-                      dict(goal=board.goal, repository='demo/repo', tasks=board.scopes(), turn_limit=1))
-        self.assertEqual(shift.queue(cards)[0], [second])
+
+        calls = []
+        outcome = dict(version=1, outcome='completed', evidence='Fixture overview check passed.')
+
+        async def run(event, *_):
+            calls.append(event['issue'])
+            return json.dumps(outcome), None
+
+        runner = SimpleNamespace(repos={'demo/repo': {}}, revision=lambda _: 'a' * 40, run=run)
+
+        def shift_for(board):
+            return Shift(board, Claims(board.store, board.project), runner, self.root,
+                         dict(goal=board.goal, repository='demo/repo', tasks=board.scopes(), turn_limit=2))
+
+        shift = shift_for(board)
+        ready, summary = shift.queue(cards)
+        self.assertEqual(ready, [])
+        self.assertIn('prerequisite evidence unavailable', summary)
+        self.assertIsNone(shift.latest(first))
+
+        board.transition(first, 'Done', 'Todo')
+        await shift.run()
+        self.assertEqual(calls, [first])
+        cards = board.read()
+        self.assertEqual(cards[first]['state'], 'In Review')
+        self.assertEqual(cards[second]['state'], 'Todo')
+        self.assertEqual(shift.queue(cards)[0], [])
+        board.transition(first, 'In Review', 'Done')
+
+        restarted = LocalBoard(Store(self.store.path), 'demo')
+        shift = shift_for(restarted)
+        result = shift.latest(first)
+        self.assertEqual(result['outcome'], 'completed')
+        self.assertEqual(json.loads((self.root / f"{result['run']}.txt").read_text()), outcome)
+        self.assertEqual(shift.queue(restarted.read())[0], [second])
 
     def test_concurrent_open_add_and_comment(self):
         start = Barrier(8, timeout=5)
