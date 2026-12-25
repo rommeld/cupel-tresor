@@ -52,6 +52,7 @@ class LocalBoard:
             raise WorkerError('Expected a task title.')
         if not isinstance(paths, (tuple, list)) or not paths or any(
                 not isinstance(p, str) or not p or '\0' in p or p.startswith('/') or '..' in PurePosixPath(p).parts
+                or '.git' in p.lower().split('/')
                 or str(PurePosixPath(p)) != p for p in paths):
             raise WorkerError('Expected repository-relative paths.')
         blockers = list(dict.fromkeys(blockers))

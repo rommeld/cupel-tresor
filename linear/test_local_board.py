@@ -58,6 +58,14 @@ class LocalBoardTest(unittest.TestCase):
         self.assertEqual(len({card['identifier'] for card in cards.values()}), 9)
         self.assertEqual(cards[board.goal]['comments'], ['Opened'])
 
+    def test_admission_rejects_git_metadata_segments(self):
+        for path in ('.git/config', 'nested/.GiT/config', '.GIT'):
+            with self.subTest(path=path), self.assertRaises(WorkerError):
+                self.board.add('Task', ['src', path])
+        self.assertEqual(self.board.scopes(), {})
+        issue = self.board.add('Task', ['docs/.github'])
+        self.assertEqual(self.board.scopes(), {issue: ['docs/.github']})
+
     def test_isolation_and_dependency_guards(self):
         other = LocalBoard(self.store, 'other')
         foreign = other.add('Another project', ['.'])
