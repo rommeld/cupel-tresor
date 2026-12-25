@@ -23,6 +23,10 @@ class LocalBoard:
                     seq INTEGER PRIMARY KEY, project TEXT NOT NULL, issue TEXT NOT NULL,
                     key TEXT NOT NULL, body TEXT NOT NULL, UNIQUE (project, key)
                 );
+                CREATE TABLE IF NOT EXISTS local_assignment (
+                    project TEXT NOT NULL, issue TEXT NOT NULL, role TEXT NOT NULL, log TEXT NOT NULL,
+                    PRIMARY KEY (project, issue)
+                );
             ''')
             db.execute('''INSERT INTO local_issue(project, number, issue, title) VALUES (?,0,?,'Local goal')
                           ON CONFLICT(project, number) DO NOTHING''', (project, str(uuid4())))
@@ -47,9 +51,12 @@ class LocalBoard:
                 cards[row['issue']]['comments'].append(row['body'])
             return cards
 
-    def add(self, title, paths, blockers=()):
+    def add(self, title, paths, blockers=(), *, role='builder', log=''):
         if not isinstance(title, str) or not title.strip():
             raise WorkerError('Expected a task title.')
+        if (role not in ('builder', 'triage') or not isinstance(log, str)
+                or (not log.strip() if role == 'triage' else bool(log))):
+            raise WorkerError('Expected a private log for triage only.')
         if not isinstance(paths, (tuple, list)) or not paths or any(
                 not isinstance(p, str) or not p or '\0' in p or p.startswith('/') or '..' in PurePosixPath(p).parts
                 or '.git' in p.lower().split('/')
@@ -65,7 +72,17 @@ class LocalBoard:
             db.execute('''INSERT INTO local_issue(project, number, issue, title, paths, blockers)
                           SELECT ?, max(number)+1, ?, ?, ?, ? FROM local_issue WHERE project=?''',
                        (self.project, issue, title, json.dumps(paths), json.dumps(blockers), self.project))
+            if role != 'builder':
+                db.execute('INSERT INTO local_assignment VALUES (?,?,?,?)', (self.project, issue, role, log))
         return issue
+
+    def assignment(self, issue):
+        row = self.store.one('''SELECT a.role, a.log FROM local_issue i LEFT JOIN local_assignment a
+                                ON a.project=i.project AND a.issue=i.issue
+                                WHERE i.project=? AND i.issue=?''', self.project, issue)
+        if row is None:
+            raise WorkerError('Issue is not on this local board.')
+        return ('builder', '') if row['role'] is None else (row['role'], row['log'])
 
     def scopes(self):
         with self.store.db() as db:

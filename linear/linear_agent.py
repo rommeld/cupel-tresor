@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import uuid
 
-from linear_agent_worker import Docker, Publisher, Runner, Stopped, WorkerError, request_json
+from linear_agent_worker import Docker, Publisher, ReviewRejected, Runner, Stopped, WorkerError, request_json, review_notice
 
 
 MAX_BODY = 768 * 1024
@@ -76,6 +76,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS session (
                     id TEXT PRIMARY KEY, repo TEXT, revision TEXT, acp TEXT
                 );
+                CREATE TABLE IF NOT EXISTS implementation_review (binding TEXT PRIMARY KEY, run TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS event (
                     seq INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, session TEXT NOT NULL,
                     action TEXT NOT NULL, actor TEXT, text TEXT NOT NULL,
@@ -459,8 +460,21 @@ class Bridge:
             def authorize():
                 return row['actor'] in self.delegates and self.linear.delegated(row['session'], issue)
 
-            answer, url = await self.runner.implement(row | {'text': text}, name, revision, cancelled,
-                store=self.store, workspace=self.linear.config['workspace'], issue=issue, authorize=authorize)
+            try:
+                answer, url = await self.runner.implement(row | {'text': text}, name, revision, cancelled,
+                    store=self.store, workspace=self.linear.config['workspace'], issue=issue, authorize=authorize)
+            except ReviewRejected as error:
+                if cancelled():
+                    raise Stopped
+                try:
+                    confirmed = await asyncio.to_thread(authorize)
+                except Exception:
+                    confirmed = False
+                if confirmed is not True:
+                    return 'error', 'No draft was published. Delegation could not be confirmed.', None
+                if cancelled():
+                    raise Stopped
+                return 'error', review_notice(error.category, row['key']), None
             return 'response', answer, url
         acp = session["acp"] if same else None
 

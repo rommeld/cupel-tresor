@@ -6,3 +6,12 @@
 - Explicitly assigned workers and reviewers do their own task. Do not spawn other agents or take over as lead.
 - Claim work by name in your pane. Post brief progress and evidence of what you checked there. The lead or reporter posts those updates only to the approved private board. Never invent progress or results.
 - Do not post costs, secrets, or personal details. Keep Markdown and code comments minimal. Keep changes repo-local. Do not edit Cupel itself or global configuration.
+
+## Team roster
+
+- Kit and Lin build from assigned, scoped issues.
+- Jo reviews code independently using the `code-review` skill. Send concrete changes to the issue through the lead or reporter.
+- Ivy handles distribution and writes the changelog from merged Git history.
+- Ada and Max triage ops and bugs from sanitized logs. Reproduce the failure, identify the root cause, and make the smallest fix. Show that the regression test fails before the fix and passes after it.
+
+Multiple builders and triagers can work at the same time on disjoint scopes.

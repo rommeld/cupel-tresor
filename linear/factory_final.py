@@ -4,7 +4,7 @@ import re
 from threading import Lock
 from uuid import UUID
 
-from linear_agent_worker import WorkerError
+from linear_agent_worker import REVIEW_ACTIONS, WorkerError, review_notice
 
 
 RESULT = {'In Review': 'HANDOFF', 'Backlog': 'BLOCKED'}
@@ -38,7 +38,7 @@ class Finals:
                 db.execute('ALTER TABLE factory_final ADD COLUMN summary TEXT')
             self._reject_conflicts(db)
 
-    def stage(self, card, run, target, body, peer=None, *, record=None):
+    def stage(self, card, run, target, body, peer=None, *, record=None, correction=None):
         """Record the intent; render the handoff from fixed status, never caller text."""
         issue = card['id']
         ids = (issue, run) if peer is None else (issue, run, peer)
@@ -53,6 +53,8 @@ class Finals:
                 goal, repo, revision, artifact = record
                 if body not in CATEGORY or target != ('In Review' if body == 'completed' else 'Backlog'):
                     raise WorkerError('Invalid factory outcome.')
+                if correction is not None and (correction not in REVIEW_ACTIONS or body != 'failed' or peer or artifact):
+                    raise WorkerError('Invalid review correction.')
                 claim = db.execute('SELECT worker FROM factory_claim WHERE project=? AND issue=? AND run=?',
                                    (self.project, issue, run)).fetchone()
                 if claim is None:
@@ -65,6 +67,9 @@ class Finals:
                           'passed' if body == 'completed' and artifact else 'not confirmed')
                 summary = (f'{CATEGORY[body]}; {worker}; run {run}; revision {public_revision}; '
                            f'checks {checks}. Details saved locally.')
+                if correction is not None:
+                    summary = review_notice(correction, run)
+                    body = 'review_rejected'
                 db.execute('''INSERT INTO factory_result(project, goal, repo, issue, run, revision, fingerprint,
                               outcome, artifact) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(run) DO NOTHING''',
                            (self.project, goal, repo, issue, run, revision, digest, body, artifact))
