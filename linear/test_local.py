@@ -1,0 +1,115 @@
+"""Offline integration coverage for the trusted local CLI."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+
+CLI = Path(__file__).with_name('local.py').resolve()
+
+
+class LocalTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=CLI.parent.parent))).resolve()
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        self.repo = root / 'repo'
+        self.repo.mkdir()
+        self.calls = root / 'calls'
+        self.calls.mkdir()
+        self.state = self.repo / '.git' / 'tresor-local'
+        self.env = dict(PATH=os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.defpath)),
+                        HOME=str(root), CUPEL_HOME=str(root / 'cupel-home'), TMPDIR=str(root),
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
+                        PYTHONDONTWRITEBYTECODE='1', LC_ALL='C')
+        self.git('init', '-q', '-b', 'main')
+        for name in ('alpha', 'beta', 'gamma'):
+            (self.repo / f'{name}.txt').write_text('original\n')
+        self.git('add', '.')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 '-c', 'commit.gpgsign=false', '-c', f'core.hooksPath={os.devnull}', 'commit', '-qm', 'Fixture')
+        fake = bin_dir / 'cupel'
+        fake.write_text(f'#!{sys.executable}\n' + textwrap.dedent('''\
+            import json
+            from pathlib import Path
+            import subprocess
+            import sys
+            import time
+            import uuid
+
+            root = Path(__file__).resolve().parents[1]
+            cwd = Path.cwd().resolve()
+            marker = root / 'calls' / cwd.name
+            marker.touch(exist_ok=False)
+            assert '--plain' in sys.argv[1:]
+            assert cwd.parent == root / 'repo/.git/tresor-local/worktrees', cwd
+            assert str(uuid.UUID(cwd.name)) == cwd.name
+            assert subprocess.run(['git', 'symbolic-ref', '-q', 'HEAD']).returncode == 1
+            prompt = sys.stdin.read()
+            names = [name for name in ('alpha', 'beta', 'gamma') if f'{name}.txt' in prompt]
+            assert len(names) == 1, names
+            name, = names
+            if name != 'gamma':
+                deadline = time.monotonic() + 5
+                while len(list((root / 'calls').iterdir())) < 2:
+                    if time.monotonic() >= deadline:
+                        sys.exit('second worker never started')
+                    time.sleep(0.01)
+
+            Path(f'{name}.txt').write_text(f'updated {name}\\n')
+            marker.write_text(name)
+            print('cupel - fixture (fixture)')
+            print(f"tools: read, grep, apply_patch, bash, jobs | cwd: {cwd} | 'exit' to quit\\n")
+            print(f'\\n[read {name}.txt]')
+            print(json.dumps({'unrelated': 'tool output'}))
+            print(json.dumps(dict(version=1, outcome='completed', evidence=f'Updated {name}')))
+            print('[0 in / 0 out / 0 cached, $0.0000]')
+            '''))
+        fake.chmod(0o700)
+
+    def command(self, *args, check=True):
+        result = subprocess.run(args, cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        return result
+
+    def git(self, *args):
+        return self.command('git', *args).stdout.strip()
+
+    def local(self, *args, check=True):
+        return self.command(sys.executable, str(CLI), '--repo', str(self.repo), *args, check=check)
+
+    def test_trust_parallel_review_and_persistent_turn_cap(self):
+        head = self.git('rev-parse', 'HEAD')
+        self.local('add', 'Fixture Alpha', '--path', 'alpha.txt')
+        self.local('add', 'Fixture Beta', '--path', 'beta.txt')
+        preview = self.local('preview').stdout
+        for title in ('Fixture Alpha', 'Fixture Beta'):
+            self.assertIn(title, preview)
+        self.assertEqual(list(self.calls.iterdir()), [])
+
+        run = ('run', '--turn-limit', '2', '--workers', '2')
+        refused = self.local(*run, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('--trust-local', refused.stdout)
+        self.assertEqual(list(self.calls.iterdir()), [])
+
+        self.local(*run, '--trust-local')
+        self.assertTrue(self.state.is_dir())
+        calls = {marker.name for marker in self.calls.iterdir()}
+        self.assertCountEqual([marker.read_text() for marker in self.calls.iterdir()], ['alpha', 'beta'])
+        status = self.local('status').stdout
+        for title in ('Fixture Alpha', 'Fixture Beta'):
+            self.assertTrue(any(title in line and 'review' in line.lower() for line in status.splitlines()), status)
+
+        self.local('add', 'Fixture Gamma', '--path', 'gamma.txt')
+        self.local(*run, '--trust-local')
+        self.assertEqual({marker.name for marker in self.calls.iterdir()}, calls)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git('symbolic-ref', '--short', 'HEAD'), 'main')
+        self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '')
