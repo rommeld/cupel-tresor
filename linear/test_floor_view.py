@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import patch
 
-from floor_view import render
+from floor import Controller
+from floor_view import NAMES, STATUS, render
 
 
 STYLES = {'normal', 'dim', 'accent', 'good', 'warn', 'bad', 'highlight', 'heading',
@@ -20,7 +22,8 @@ def plain(frame):
 class FloorViewTest(unittest.TestCase):
     def test_exact_printable_bounds_in_all_layouts(self):
         rows = [task(1, state='In Progress', worker='Worker-1'), task(2, state='Canceled')]
-        for w, h in ((80, 24), (103, 36), (213, 54), (48, 16), (36, 12), (11, 4), (1, 1), (0, 3), (10, 0)):
+        for w, h in ((80, 24), (72, 31), (103, 36), (90, 53), (213, 54), (48, 16), (36, 12), (11, 4),
+                     (1, 1), (0, 3), (10, 0)):
             for detail in (False, True):
                 with self.subTest(w=w, h=h, detail=detail):
                     frame = render(w, h, rows, 0, False, 7, detail=detail, message='Confirm\nnext\x1b', crew=CREW)
@@ -48,62 +51,109 @@ class FloorViewTest(unittest.TestCase):
         self.assertIn('Stale claim:', idle)
 
     def test_six_crew_stations_are_legible_without_color(self):
-        for w, h in ((80, 24), (103, 36), (140, 45), (213, 54)):
+        for w, h in ((79, 24), (103, 36), (140, 46), (210, 54)):
             with self.subTest(w=w, h=h):
                 lines = plain(render(w, h, [task(1)], 0, False, 0, crew=CREW))
                 deck = next(i for i, line in enumerate(lines) if 'REX CREW / LIVE' in line)
                 dispatch = next(i for i, line in enumerate(lines) if 'DISPATCH' in line)
                 art = lines[deck + 1:dispatch]
-                positions = []
-                for name, state in zip(('Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo'),
-                                       ('WORK', 'WAITING', 'IDLE', 'OFFLINE', 'WORK', 'UNKNOWN')):
-                    y = next(i for i, line in enumerate(art) if f' {name} ' in line)
-                    x = art[y].index(name)
-                    self.assertIn(state, art[y + 1][x - 3:x + 8])
-                    positions.append((y, x))
-                self.assertGreater(positions[3][0], positions[0][0])
-                self.assertLess(positions[3][1], positions[0][1])
-                self.assertTrue(any('=+::::/' in line or '=+::::::/' in line for line in art))
-                self.assertGreaterEqual(sum('/.:' in line for line in art), 2)
+                for (name, state), following in zip(CREW, (*NAMES[1:], '')):
+                    line = next(line for line in art if f'@{name} ' in line)
+                    at = line.index(f'@{name} ') + 1
+                    end = line.find(f'@{following} ', at) if following else -1
+                    self.assertEqual(line[at:end if end >= 0 else None].split()[-1], f'[{STATUS[state][0]}]')
+                self.assertEqual(sum(line.count('[#]') for line in art), 6)
+                self.assertTrue(any('Ada Ops' in line for line in art))
                 self.assertIn('[ LOCAL | IDLE ]', '\n'.join(lines))
                 self.assertIn('LOCAL-1', '\n'.join(lines))
                 self.assertEqual(any('#####' in line for line in lines), w >= 103)
 
-    def test_demo_station_plaques_survive_foreground_overlap(self):
-        expected = dict(Ada='WORK', Lin='IDLE', Ivy='WORK', Max='WAITING', Kit='WORK', Jo='OFFLINE')
-        for w, h in ((79, 24), (103, 36), (140, 45), (213, 54)):
-            for tick in (0, 2, 7):
-                lines = plain(render(w, h, [task(1)], 0, False, tick, demo=True, running=True))
-                for name, state in expected.items():
-                    with self.subTest(w=w, h=h, tick=tick, name=name):
-                        y, line = next((y, line) for y, line in enumerate(lines) if f' {name} ' in line)
-                        index = line.index(f' {name} ')
-                        left, right = line.rfind('|', 0, index + 1), line.find('|', index + len(name) + 2)
-                        self.assertGreaterEqual(left, 0)
-                        self.assertGreater(right, index)
-                        self.assertRegex(lines[y + 1][left:right + 1], rf'^\| +{state} +\|$')
+    def test_sprite_paths_walk_dwell_and_return_without_overlaps(self):
+        flags = []
+        glyphs = '@%$&~;'
+
+        def silhouette(index, state, tick, *, walking, facing, compact):
+            flags.append((state, walking, facing))
+            sw, sh = (5, 3) if compact else (7, 5)
+            return (((glyphs[index], 'selected'),) * sw,) * sh
+
+        for w, h in ((79, 24), (103, 36), (140, 46), (210, 54)):
+            with self.subTest(w=w, h=h), patch('floor_view.sprite', side_effect=silhouette):
+                positions = [[] for _ in NAMES]
+                crew = tuple(zip(NAMES, ('working', 'idle', 'working', 'waiting', 'offline', 'unknown')))
+                for tick in range(72):
+                    flags.clear()
+                    frame = render(w, h, [task(1)], 0, False, tick, crew=crew)
+                    pixels = [(y, x, char) for y, line in enumerate(frame)
+                              for x, char in enumerate(''.join(text if style == 'selected' else ' ' * len(text)
+                                                               for text, style in line)) if char in glyphs]
+                    self.assertEqual(len(flags), 6)
+                    for i, ((state, walking, facing), (_, expected)) in enumerate(zip(flags, crew)):
+                        self.assertEqual(state, expected)
+                        cells = [(x, y) for y, x, glyph in pixels if glyph == glyphs[i]]
+                        self.assertEqual(len(cells), 15 if h <= 36 else 35)
+                        x, y = cells[0]
+                        positions[i].append((x, y, walking, facing))
+                for i, path in enumerate(positions):
+                    if i >= 3:
+                        self.assertEqual(len(set(path)), 1)
+                        self.assertFalse(path[0][2])
+                        continue
+                    stops = {x for x, _, walking, _ in path if not walking}
+                    self.assertEqual(len(stops), 2)
+                    self.assertGreaterEqual(max(stops) - min(stops), 6)
+                    self.assertEqual({facing for _, _, walking, facing in path if walking}, {-1, 1})
+                    if h >= 36:
+                        self.assertGreater(len({y for _, y, _, _ in path}), 1)
+                    self.assertTrue(all(abs(a[0] - b[0]) <= 2 and abs(a[1] - b[1]) <= 1
+                                        for a, b in zip(path, path[1:])))
+
+    def test_platform_edges_and_side_faces_survive_animation(self):
+        for width, height in ((103, 36), (140, 46), (210, 54)):
+            for tick in range(0, 60, 3):
+                with self.subTest(width=width, height=height, tick=tick):
+                    lines = plain(render(width, height, [], 0, False, tick))
+                    self.assertEqual(sum(line.rstrip().endswith('+::/') for line in lines), 2)
+                    self.assertEqual(sum(line.rstrip().endswith('|:/') for line in lines), 2)
+                    sides = [(y, line.rindex('/:|')) for y, line in enumerate(lines) if line.rstrip().endswith('/:|')]
+                    self.assertGreaterEqual(len(sides), 8)
+                    self.assertTrue(all(b[0] != a[0] + 1 or b[1] == a[1] - 1 for a, b in zip(sides, sides[1:])))
+                    self.assertTrue(all(sum(f'[{bay}]' in line for line in lines) == 1
+                                        for bay in ('RELAY', 'FORGE', 'LIFT', 'DIAG', 'MILL', 'SCAN')))
+                    self.assertEqual(sum(line.count('[#]') for line in lines), 6)
+
+    def test_space_keeps_the_current_animation_frame(self):
+        controller = Controller(None, True)
+        controller.frame()
+        before = render(79, 24, controller.rows, 0, False, controller.tick, demo=True)
+        controller.key(' ')
+        controller.frame()
+        self.assertEqual(before, render(79, 24, controller.rows, 0, False, controller.tick, demo=True))
 
     def test_crew_animation_and_sources_do_not_invent_live_status(self):
         rows = [task(1, state='In Progress', worker='Worker-1'), task(2, state='In Progress', worker='Stale')]
-        base = plain(render(80, 24, rows, 0, False, 0, crew=CREW))
-        next_frame = plain(render(80, 24, rows, 0, False, 2, crew=CREW))
-        self.assertIn('/<:>/', '\n'.join(base))
-        self.assertIn('/<*>/', '\n'.join(next_frame))
-        self.assertIn('[x_x]', '\n'.join(base))
-        self.assertIn('[x_x]', '\n'.join(next_frame))
         self.assertEqual(render(80, 24, rows, 0, True, 0, crew=CREW),
                          render(80, 24, rows, 0, True, 2, crew=CREW))
         local = '\n'.join(plain(render(80, 24, rows, 0, False, 0, crew=(('fixture-name', 'working'),))))
         self.assertIn('LOCAL CREW / VISIBLE CLAIMS', local)
-        self.assertIn('EMPTY', local)
+        self.assertRegex(local, r'Bot 2 +\[IDLE\]')
         self.assertNotIn('Ada', local)
         self.assertNotIn('fixture-name', local)
+        idle = render(79, 24, [], 0, False, 0, running=False)
+        self.assertNotEqual(idle, render(79, 24, [], 0, False, 9, running=False))
+        self.assertNotIn('WORK', '\n'.join(plain(idle)))
         demo = '\n'.join(plain(render(80, 24, rows, 0, False, 0, demo=True, crew=CREW)))
         self.assertIn('DEMO CREW / SIMULATED', demo)
         self.assertNotIn('REX CREW', demo)
         for scene in (local, demo):
-            self.assertIn('=+::::/', scene)
             self.assertIn('[#]', scene)
+
+    def test_compact_crew_labels_preserve_worker_numbers(self):
+        rows = [task(i, state='In Progress', worker=f'Worker-{i}') for i in (1, 2, 10)]
+        lines = plain(render(48, 16, rows, 0, False, 0))
+        deck = next(i for i, line in enumerate(lines) if 'LOCAL CREW' in line)
+        self.assertEqual(lines[deck + 1].split()[:3], [':W-1', ':W-2', ':W-10'])
+        self.assertEqual(lines[deck + 2].split()[:3], ['WORK', 'WORK', 'WORK'])
 
     def test_activity_override_survives_filter_without_claiming_visible_work(self):
         rows = [task(1, state='In Progress'), task(2, state='In Progress', worker='Stale'),
