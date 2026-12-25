@@ -48,25 +48,49 @@ class FloorViewTest(unittest.TestCase):
         self.assertIn('Stale claim:', idle)
 
     def test_six_crew_stations_are_legible_without_color(self):
-        for w, h in ((80, 24), (103, 36)):
+        for w, h in ((80, 24), (103, 36), (140, 45), (213, 54)):
             with self.subTest(w=w, h=h):
                 lines = plain(render(w, h, [task(1)], 0, False, 0, crew=CREW))
                 deck = next(i for i, line in enumerate(lines) if 'REX CREW / LIVE' in line)
-                names, states = lines[deck + 5:deck + 7]
-                self.assertEqual(names.split(), ['Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo'])
-                self.assertEqual(states.split(), ['WORK', 'WAITING', 'IDLE', 'OFFLINE', 'WORK', 'UNKNOWN'])
-                self.assertEqual(len({head for head in lines[deck + 2].split() if head != ':'}), 6)
+                dispatch = next(i for i, line in enumerate(lines) if 'DISPATCH' in line)
+                art = lines[deck + 1:dispatch]
+                positions = []
+                for name, state in zip(('Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo'),
+                                       ('WORK', 'WAITING', 'IDLE', 'OFFLINE', 'WORK', 'UNKNOWN')):
+                    y = next(i for i, line in enumerate(art) if f' {name} ' in line)
+                    x = art[y].index(name)
+                    self.assertIn(state, art[y + 1][x - 3:x + 8])
+                    positions.append((y, x))
+                self.assertGreater(positions[3][0], positions[0][0])
+                self.assertLess(positions[3][1], positions[0][1])
+                self.assertTrue(any('=+::::/' in line or '=+::::::/' in line for line in art))
+                self.assertGreaterEqual(sum('/.:' in line for line in art), 2)
                 self.assertIn('[ LOCAL | IDLE ]', '\n'.join(lines))
                 self.assertIn('LOCAL-1', '\n'.join(lines))
                 self.assertEqual(any('#####' in line for line in lines), w >= 103)
+
+    def test_demo_station_plaques_survive_foreground_overlap(self):
+        expected = dict(Ada='WORK', Lin='IDLE', Ivy='WORK', Max='WAITING', Kit='WORK', Jo='OFFLINE')
+        for w, h in ((79, 24), (103, 36), (140, 45), (213, 54)):
+            for tick in (0, 2, 7):
+                lines = plain(render(w, h, [task(1)], 0, False, tick, demo=True, running=True))
+                for name, state in expected.items():
+                    with self.subTest(w=w, h=h, tick=tick, name=name):
+                        y, line = next((y, line) for y, line in enumerate(lines) if f' {name} ' in line)
+                        index = line.index(f' {name} ')
+                        left, right = line.rfind('|', 0, index + 1), line.find('|', index + len(name) + 2)
+                        self.assertGreaterEqual(left, 0)
+                        self.assertGreater(right, index)
+                        self.assertRegex(lines[y + 1][left:right + 1], rf'^\| +{state} +\|$')
 
     def test_crew_animation_and_sources_do_not_invent_live_status(self):
         rows = [task(1, state='In Progress', worker='Worker-1'), task(2, state='In Progress', worker='Stale')]
         base = plain(render(80, 24, rows, 0, False, 0, crew=CREW))
         next_frame = plain(render(80, 24, rows, 0, False, 2, crew=CREW))
-        bay = next(i for i, line in enumerate(base) if 'REX CREW' in line)
-        self.assertNotEqual(base[bay + 4][:13], next_frame[bay + 4][:13])
-        self.assertEqual(base[bay + 1][40:53], next_frame[bay + 1][40:53])
+        self.assertIn('/<:>/', '\n'.join(base))
+        self.assertIn('/<*>/', '\n'.join(next_frame))
+        self.assertIn('[x_x]', '\n'.join(base))
+        self.assertIn('[x_x]', '\n'.join(next_frame))
         self.assertEqual(render(80, 24, rows, 0, True, 0, crew=CREW),
                          render(80, 24, rows, 0, True, 2, crew=CREW))
         local = '\n'.join(plain(render(80, 24, rows, 0, False, 0, crew=(('fixture-name', 'working'),))))
@@ -77,6 +101,9 @@ class FloorViewTest(unittest.TestCase):
         demo = '\n'.join(plain(render(80, 24, rows, 0, False, 0, demo=True, crew=CREW)))
         self.assertIn('DEMO CREW / SIMULATED', demo)
         self.assertNotIn('REX CREW', demo)
+        for scene in (local, demo):
+            self.assertIn('=+::::/', scene)
+            self.assertIn('[#]', scene)
 
     def test_activity_override_survives_filter_without_claiming_visible_work(self):
         rows = [task(1, state='In Progress'), task(2, state='In Progress', worker='Stale'),
