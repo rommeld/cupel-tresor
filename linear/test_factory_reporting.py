@@ -11,6 +11,28 @@ from linear_agent_worker import WorkerError
 
 
 class ReportingTest(unittest.TestCase):
+    def test_unknown_original_owner_cannot_be_adopted_on_retry(self):
+        with TemporaryDirectory() as root:
+            board = DemoBoard()
+            issue = board.add('Task')
+            path = Path(root) / 'state.db'
+            reporter = Reporter(board, Claims(Store(path), 'fixture'), [issue])
+            read = board.read
+
+            def unavailable():
+                raise TimeoutError('Fixture board timeout.')
+
+            board.read = unavailable
+            reporter.notify(issue, 'Old progress', 'progress')
+            board.read = read
+            board.cards[issue]['assignee'] = str(uuid4())
+            restarted = Reporter(board, Claims(Store(path), 'fixture'), [issue])
+            with self.assertRaisesRegex(WorkerError, 'no original owner'):
+                restarted.flush()
+            restarted.notify(issue, 'Old progress', 'progress')
+            restarted.notify(issue, 'New progress', 'new-progress')
+            self.assertEqual(board.cards[issue]['comments'], ['New progress'])
+
     def test_notify_never_raises_on_claim_or_progress_delivery_failure(self):
         for kind in ('CLAIM', 'PROGRESS'):
             with self.subTest(kind=kind), TemporaryDirectory() as root:

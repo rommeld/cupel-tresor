@@ -269,10 +269,17 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Project turns: 0', operate(self.root, api, 'preview', None, None))
         self.assertFalse(api.writes)
         rejected = configured_shift(self.root, api).reporter
+
+        def unavailable(*args):
+            raise WorkerError('Fixture delivery unavailable.')
+
+        rejected.board.comment = unavailable
+        with self.assertRaisesRegex(WorkerError, 'delivery unavailable'):
+            rejected.post(BLOCKER, 'Still working', 'worker:progress')
         project = api.issues[BLOCKER]['project']
         api.issues[BLOCKER]['project'] = ref(OTHER)
         with self.assertRaises(WorkerError):
-            rejected.post(BLOCKER, 'Still working', 'worker:progress')
+            configured_shift(self.root, api).reporter.flush()
         self.assertFalse(api.writes)
         api.issues[BLOCKER]['project'] = project
         restarted = configured_shift(self.root, api).reporter
