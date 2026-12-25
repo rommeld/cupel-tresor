@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
 from sqlite3 import IntegrityError
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 
@@ -127,6 +129,49 @@ class FinalsTest(unittest.TestCase):
                 self.assertTrue(self.claims.release(issue, run))
                 self.board.cards[issue] = card
         self.assertFalse(self.board.messages)
+
+    def test_conflicted_result_cannot_be_promoted_or_reused_after_reconciliation(self):
+        root = self.path.parent
+        goal = self.board.add('Goal')
+        self.board.cards[self.b]['blockers'] = [self.a]
+        runner = SimpleNamespace(repos={'demo/repo': {'fork': 'demo-fork/repo'}}, publisher=object())
+        result = dict(version=1, outcome='completed', evidence='Fixture evidence')
+
+        def shift():
+            return Shift(self.board, self.claims, runner, root, dict(
+                goal=goal, repository='demo/repo', mode='patch', tasks={self.a: ['.'], self.b: ['.']}))
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.board.cards[self.a]['state'] = 'Todo'
+                current = shift()
+                current.closing = False
+                with current.leadership():
+                    card, run = self.start(self.a)
+                    current.prompt(card, self.board.read())
+                    self.board.transition(self.a, 'In Progress', 'In Review')
+                    if legacy:
+                        current.finals.stage(card, run, 'In Review', 'completed',
+                                             record=(goal, 'demo/repo', 'a' * 40, 'fixture-artifact'))
+                        (root / f'{run}.txt').write_text(json.dumps(result))
+                        self.claims.store.save("UPDATE factory_final SET status='conflict' WHERE run=?", run)
+                    else:
+                        current.finish(card, run, 'a' * 40, result, 'fixture-artifact')
+                    self.assertEqual(current.finals.conflicts(), {self.a})
+                self.claims.store.save('UPDATE factory_claim SET expires=0 WHERE run=?', run)
+                self.reopen()
+                shift().reconcile(run)
+                self.reopen()
+                current = shift()
+                self.assertEqual(current.finals.conflicts(), set())
+                self.assertEqual(self.board.cards[self.a]['state'], 'In Review')
+                with self.assertRaisesRegex(WorkerError, 'No verified patch'):
+                    current.promote(run, runner, lambda: False, lambda issue: issue == self.a)
+                self.board.transition(self.a, 'In Review', 'Done')
+                cards = self.board.read()
+                with self.assertRaisesRegex(WorkerError, 'Missing or stale factory handoff'):
+                    current.prompt(cards[self.b], cards)
+                self.assertIsNone(current.latest(self.a)['artifact'])
 
     def test_project_mismatch_blocks_delivery(self):
         self.finals.stage(*self.start(self.a), 'In Review', '')
