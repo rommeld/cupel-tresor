@@ -33,6 +33,11 @@ class WorkerValidationTest(unittest.IsolatedAsyncioTestCase):
         runner._turn = turn
         shift = Shift(self.board, self.claims, runner, self.root, self.options)
         with patch('linear_agent_worker.snapshot'):
+            event = dict(session='fixture', text='Fixture prompt')
+            args = ('team/code', 'fixture', None, lambda _: None, lambda: False)
+            self.assertEqual(await runner.run(event, *args), (answer, None))
+            with self.assertRaisesRegex(WorkerError, 'Incomplete fixture answer'):
+                await runner.run(event | {'untruncated': True}, *args)
             await shift.run()
         self.assertEqual(self.board.cards[self.issue]['state'], 'Backlog')
 
@@ -63,16 +68,17 @@ class WorkerValidationTest(unittest.IsolatedAsyncioTestCase):
 
         runner = SimpleNamespace(run=run, repos={'team/code': {}}, revision=lambda _: 'fixture')
         shift = Shift(self.board, self.claims, runner, self.root, self.options)
-        post = shift.reporter.post
+        comment = self.board.comment
 
         def unavailable(issue, body, key):
             if 'PROGRESS' in body:
                 raise WorkerError('Fixture reporting failure.')
-            return post(issue, body, key)
+            return comment(issue, body, key)
 
-        shift.reporter.post = unavailable
+        self.board.comment = unavailable
         await shift.run()
         row = shift.latest(self.issue)
         self.assertEqual(self.board.cards[self.issue]['state'], 'In Review')
+        self.assertIsNotNone(self.claims.store.one('SELECT 1 FROM factory_report WHERE body LIKE ?', '%PROGRESS%'))
         self.assertNotIn('Fixture diagnostic', str(self.board.messages))
         self.assertIn('Fixture diagnostic', (self.root / f"{row['run']}.txt").read_text())
