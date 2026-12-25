@@ -35,6 +35,23 @@ class Reauthorize(Exception):
     pass
 
 
+class LinearGraphError(WorkerError):
+    def __init__(self, errors):
+        super().__init__("Linear rejected the request.")
+        self.denied = False
+        for error in errors if isinstance(errors, list) else ():
+            extensions = error.get("extensions") if isinstance(error, dict) else None
+            if isinstance(extensions, dict):
+                for key in ("code", "type"):
+                    value = extensions.get(key)
+                    if isinstance(value, str) and value.upper().replace(" ", "_") in {
+                        "AUTHENTICATION_ERROR", "UNAUTHENTICATED", "FORBIDDEN",
+                        "PERMISSION_DENIED", "AUTHORIZATION_ERROR", "NOT_FOUND",
+                    }:
+                        self.denied = True
+                        return
+
+
 class Reject(Exception):
     def __init__(self, status):
         self.status = status
@@ -136,6 +153,13 @@ class Linear:
         self.store, self.config, self.secret = store, config, client_secret
         self.lock = threading.Lock()
 
+    @contextmanager
+    def installation_lock(self):
+        # The webhook server and the operator's reporter may refresh the same rotating token.
+        with self.lock, Path(self.store.path).with_suffix('.oauth.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def authorize(self):
         self.store.bind_workspace(self.config["workspace"])
         state = secrets.token_urlsafe(32)
@@ -162,7 +186,7 @@ class Linear:
         self.store.bind_workspace(self.config["workspace"])
         if self.store.save("DELETE FROM oauth WHERE singleton=1 AND state=? AND expires>?", state, time.time()) != 1:
             raise Reject(403)
-        with self.lock:
+        with self.installation_lock():
             token = self.exchange(grant_type="authorization_code", code=code, redirect_uri=self.config["redirect_uri"])
             viewer = self.graph("{ viewer { id app organization { id } } }", {}, token["access_token"])["viewer"]
             workspace = viewer["organization"]["id"]
@@ -177,11 +201,11 @@ class Linear:
         result = request_json("https://api.linear.app/graphql", data=data,
                               headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         if result.get("errors") or not result.get("data"):
-            raise WorkerError("Linear rejected the request.")
+            raise LinearGraphError(result.get("errors") or [])
         return result["data"]
 
     def token(self):
-        with self.lock:
+        with self.installation_lock():
             installation = self.store.one("SELECT * FROM installation WHERE singleton=1")
             if not installation or installation["workspace"] != self.config["workspace"]:
                 raise Reauthorize
@@ -283,8 +307,11 @@ def webhook(store, config, secret, headers, raw):
 
 
 class Bridge:
-    def __init__(self, store, linear, runner, delegates):
+    def __init__(self, store, linear, runner, delegates, workers=1):
+        if type(workers) is not int or not 1 <= workers <= 10:
+            raise ValueError("workers must be an integer from 1 through 10")
         self.store, self.linear, self.runner, self.delegates = store, linear, runner, delegates
+        self.workers = workers
 
     async def ack(self):
         await self.deliver(ack=True)
@@ -333,24 +360,38 @@ class Bridge:
                 self.store.save("UPDATE event SET state='done', text='', body=NULL WHERE seq=?", row["seq"])
 
     async def work(self):
-        while True:
-            row = self.store.one("SELECT * FROM event WHERE state='queued' ORDER BY seq LIMIT 1")
-            if not row:
-                await asyncio.sleep(0.1)
-                continue
-            self.store.save("UPDATE event SET state='running' WHERE seq=?", row["seq"])
-            try:
-                kind, body, url = await self.handle(row)
-            except Stopped:
-                # The durable stop event will report the cancellation once.
-                self.store.save("UPDATE event SET state='done', text='' WHERE seq=?", row["seq"])
-                continue
-            except WorkerError as error:
-                kind, body, url = "error", str(error), None
-            except Exception as error:
-                report(error, "worker")
-                kind, body, url = "error", "Cupel could not complete this request. Ask the pilot operator to check the bridge.", None
-            self.store.save("UPDATE event SET state='reply',kind=?,body=?,url=? WHERE seq=?", kind, body, url, row["seq"])
+        active = set()
+        async with asyncio.TaskGroup() as group:
+            while True:
+                while len(active) < self.workers:
+                    row = self.store.one("""SELECT * FROM event AS pending WHERE state='queued'
+                        AND NOT EXISTS (SELECT 1 FROM event WHERE session=pending.session AND state='running')
+                        ORDER BY seq LIMIT 1""")
+                    if not row:
+                        break
+                    # The dispatcher claims the session before scheduling the turn.
+                    self.store.save("UPDATE event SET state='running' WHERE seq=?", row["seq"])
+                    active.add(group.create_task(self.work_one(row)))
+                if not active:
+                    await asyncio.sleep(0.1)
+                    continue
+                # Poll for admissions only while there is a free worker slot.
+                timeout = 0.1 if len(active) < self.workers else None
+                _, active = await asyncio.wait(active, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+
+    async def work_one(self, row):
+        try:
+            kind, body, url = await self.handle(row)
+        except Stopped:
+            # The durable stop event will report the cancellation once.
+            self.store.save("UPDATE event SET state='done', text='' WHERE seq=?", row["seq"])
+            return
+        except WorkerError as error:
+            kind, body, url = "error", str(error), None
+        except Exception as error:
+            report(error, "worker")
+            kind, body, url = "error", "Cupel could not complete this request. Ask the pilot operator to check the bridge.", None
+        self.store.save("UPDATE event SET state='reply',kind=?,body=?,url=? WHERE seq=?", kind, body, url, row["seq"])
 
     async def handle(self, row):
         if row["action"] == "stop":
@@ -488,8 +529,15 @@ def credential(config, key):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
-    parser.add_argument("command", choices=("serve", "authorize"))
+    parser.add_argument("command", choices=("serve", "authorize", "factory"))
+    parser.add_argument("action", nargs="?", choices=("setup", "preview", "plan", "apply", "run", "pause", "resume",
+                                                      "flush", "reconcile"))
+    parser.add_argument("reference", nargs="?", help="goal identifier, approved plan filename or expired run UUID")
     args = parser.parse_args()
+    if args.command != 'factory' and (args.action or args.reference):
+        parser.error('Only factory accepts an action.')
+    if (args.action in ('setup', 'apply', 'reconcile')) != bool(args.reference):
+        parser.error('Only setup, apply and reconcile require a reference.')
     os.umask(0o077)
     config = json.loads(args.config.read_text())
     root = Path(config["state"]).resolve()
@@ -506,14 +554,24 @@ def main():
     if args.command == "authorize":
         print(linear.authorize())
         return
+    if args.command == 'factory':
+        from factory import operate
+        store.bind_workspace(config['workspace'])
+        try:
+            print(operate(root, linear, args.action or 'preview', args.reference, make_runner))
+        except WorkerError as error:
+            parser.exit(1, f'Factory: {error}\n')
+        except Exception as error:
+            report(error, 'factory')
+            parser.exit(1, 'Check the configuration, pending reports and outstanding claims before retrying.\n')
+        return
 
     with (root / "bridge.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         serve(root, config, store, linear)
 
 
-def serve(root, config, store, linear):
-    store.bind_workspace(config["workspace"])
+def make_runner(root, config, *, factory=False):
     repos = config["repositories"]
     if not repos or any(not REPO.fullmatch(name) or name.split("/")[1] in (".", "..") or
             not re.fullmatch(r"[a-zA-Z0-9_-]+", repo["branch"]) or
@@ -523,11 +581,22 @@ def serve(root, config, store, linear):
         repo["github"] = name
         repo["mirror"] = Path(repo["mirror"]).resolve(strict=True)
     publisher = None
-    if config.get("pr_enabled") is True:
+    if not factory and config.get("pr_enabled") is True:
         publisher = Publisher(credential(config, "github_upstream_token_file"), credential(config, "github_fork_token_file"))
-    runner = Runner(root, Docker(config["worker_image"], config["worker_network"],
-                                 Path(config["worker_config"]).resolve(strict=True), config["model"]), repos, publisher)
-    bridge = Bridge(store, linear, runner, {identifier(user) for user in config.get("implementation_users", [])})
+    return Runner(root, Docker(config["worker_image"], config["worker_network"],
+                               Path(config["worker_config"]).resolve(strict=True), config["model"]), repos, publisher,
+                  review=factory or config.get('review_enabled') is True)
+
+
+def serve(root, config, store, linear):
+    store.bind_workspace(config["workspace"])
+    runner = make_runner(root, config)
+    reporter = None
+    if 'factory' in config:
+        from factory import configured_shift
+        reporter = configured_shift(root, linear).reporter
+    bridge = Bridge(store, linear, runner, {identifier(user) for user in config.get("implementation_users", [])},
+                    workers=config.get("workers", 1))
     store.save("UPDATE event SET state='reply',kind='error',body=? WHERE state='running'",
                "Cupel restarted before confirming the result. Inspect the fork for an existing draft before retrying implementation.")
 
@@ -541,6 +610,8 @@ def serve(root, config, store, linear):
             thread = threading.Thread(target=http.serve_forever)
             thread.start()
             tasks = [asyncio.create_task(task()) for task in (bridge.ack, bridge.replies, bridge.work, stopped.wait)]
+            if reporter:
+                tasks.append(asyncio.create_task(reporter.deliver(report)))
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:

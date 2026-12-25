@@ -15,6 +15,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Run the offline factory scenario (first pass)
+        working-directory: linear
+        run: python3 -m unittest -v test_linear_agent.FactoryTest
+      - name: Run the offline quickstart
+        run: python3 linear/demo.py
       - name: Read the pinned Cupel revision
         id: cupel
         shell: bash
@@ -31,10 +39,7 @@ jobs:
       - name: Build the ACP binary
         working-directory: cupel-source
         run: cargo build --locked -p cupel-acp
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.13'
-      - name: Run the Linear bridge tests
+      - name: Run the Linear bridge tests (including the factory replay)
         env:
           CUPEL_LINEAR_TEST_ACP: cupel-source/target/debug/cupel-acp
-        run: python3 -m unittest discover -s linear -p test_linear_agent.py -v
+        run: python3 -m unittest discover -s linear -v
