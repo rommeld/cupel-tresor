@@ -17,6 +17,7 @@ from linear_agent_worker import WorkerError
 
 REPO = 'local/repo'
 PROJECT = str(uuid5(NAMESPACE_URL, 'tresor-local'))
+MAX_TURNS = 1000000
 
 
 def checkout(path):
@@ -85,9 +86,9 @@ def status(shift):
     shift.discover(cards)
     active = {row['issue']: row for row in shift.claims.active()}
     print('Paused' if shift.pause.exists() else 'Not paused')
-    for issue in sorted(shift.scopes):
+    for issue in sorted(shift.scopes, key=lambda issue: cards[issue]['identifier']):
         card = cards[issue]
-        print(issue, card['state'], end='')
+        print(card['identifier'], issue, card['state'], end='')
         run = active.get(issue) or shift.latest(issue)
         if run:
             path = Path('worktrees') / run['run']
@@ -104,19 +105,15 @@ def operate(args):
     store = Store(root / 'local.sqlite3')
     board = LocalBoard(store, PROJECT)
     if args.command == 'add':
-        print(board.add(args.title, args.path, blockers=[board.resolve(ref) for ref in args.after]))
+        issue = board.add(args.title, args.path, blockers=[board.resolve(ref) for ref in args.after])
+        print(board.read()[issue]['identifier'], issue)
         return
 
-    if not hasattr(board, 'milestones'):
-        board.milestones = []
-    if not hasattr(board, 'comment'):
-        board.comment = lambda *_: None
     shift = LocalShift(board, Claims(store, PROJECT), None, root,
                        dict(goal=board.goal, repository=REPO, auto_backlog=True, watch_seconds=15,
                             workers=getattr(args, 'workers', 1), turn_limit=getattr(args, 'turn_limit', 0)))
     match args.command:
         case 'preview':
-            shift.limit = 1000000
             print(shift.preview())
         case 'status':
             status(shift)
@@ -168,12 +165,15 @@ def main(argv=None):
         if name in ('run', 'watch'):
             command.add_argument('--trust-local', action='store_true', required=True,
                                  help='Allow unsandboxed execution in this trusted repository.')
-            command.add_argument('--turn-limit', required=True, type=int, help='Cumulative repository limit.')
+        if name in ('preview', 'run', 'watch'):
+            command.add_argument('--turn-limit', required=name != 'preview', default=MAX_TURNS, type=int,
+                                 help='Cumulative repository limit.')
             command.add_argument('--workers', type=int, default=1)
     args = parser.parse_args(argv)
-    if args.command in ('run', 'watch'):
-        if not 1 <= args.turn_limit <= 1000000 or not 1 <= args.workers <= 10:
-            parser.error('Expected a positive turn limit up to 1000000 and 1 to 10 workers.')
+    if args.command in ('preview', 'run', 'watch'):
+        minimum = 0 if args.command == 'preview' else 1
+        if not minimum <= args.turn_limit <= MAX_TURNS or not 1 <= args.workers <= 10:
+            parser.error(f'Expected a turn limit from {minimum} to {MAX_TURNS} and 1 to 10 workers.')
     os.umask(0o077)
     try:
         operate(args)
