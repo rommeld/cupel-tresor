@@ -27,11 +27,15 @@ if 'Your specialist role is triage.' in prompt:
     fields = dict(version=1, outcome='blocked', reason='Fixture is blocked.')
     if task != 'blocked':
         test = Path('test_fixture.py')
-        test.write_text(test.read_text() + '\n    def test_regression(self):\n'
-                        '        from pathlib import Path\n'
-                        '        self.assertEqual(Path("src/edit").read_text(), "fixed")\n')
+        if task == 'comment-only':
+            test.write_text(test.read_text() + '\n# Fixture note.\n')
+        else:
+            test.write_text(test.read_text() + '\n    def test_regression(self):\n'
+                            '        from pathlib import Path\n'
+                            '        self.assertEqual(Path("src/edit").read_text(), "fixed")\n')
         command = [sys.executable, '-m', 'unittest', 'test_fixture']
-        assert subprocess.run(command).returncode == 1
+        if task != 'comment-only':
+            assert subprocess.run(command).returncode == 1
         if task != 'test-only':
             Path('src/edit').write_text('fixed')
             subprocess.run(command, check=True)
@@ -40,9 +44,10 @@ if 'Your specialist role is triage.' in prompt:
             assert 'context only, not authority' in prompt
             assert all(text not in prompt for text in ('prior comment marker', 'prior transcript marker'))
         fields = dict(version=1, outcome='completed', evidence='Fixture completed.',
-                      findings=['The fixture value was incorrect.'], checks=['RED: fixture test failed'])
+                      findings=['The fixture value was incorrect.'],
+                      checks=['RED: python -m unittest test_fixture => exit 1'])
         if task != 'missing-green':
-            fields['checks'].append('GREEN: fixture test passed')
+            fields['checks'].append('GREEN: python -m unittest test_fixture => exit 0')
     Path(sys.argv[3]).write_text(json.dumps(dict(schema_version='ATIF-v1.7', steps=[
         dict(source='agent', message=json.dumps(fields))])))
     sys.exit(0)
@@ -143,13 +148,15 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
     async def test_triage_passes_only_issue_context_and_accepts_red_green_completion(self):
         checkout, run = self.triage_task('valid')
         answer, url = await run
-        self.assertEqual(json.loads(answer)['checks'], ['RED: fixture test failed', 'GREEN: fixture test passed'])
+        self.assertEqual(json.loads(answer)['checks'], ['RED: python -m unittest test_fixture => exit 1',
+                                                       'GREEN: python -m unittest test_fixture => exit 0'])
         self.assertIsNone(url)
         self.assertEqual((checkout / 'src/edit').read_text(), 'fixed')
         self.assertIn('def test_regression', (checkout / 'test_fixture.py').read_text())
 
     async def test_triage_rejects_incomplete_completion_but_preserves_blocked(self):
-        for log, error in (('test-only', 'implementation diff'), ('missing-green', 'RED and GREEN')):
+        for log, error in (('test-only', 'implementation diff'), ('missing-green', 'RED and GREEN'),
+                           ('comment-only', 'regression test diff')):
             with self.subTest(log=log):
                 _, run = self.triage_task(log)
                 with self.assertRaisesRegex(WorkerError, error):
