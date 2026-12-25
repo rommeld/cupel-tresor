@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from factory_claims import Claims
+from factory_final import Finals, fingerprint
 from floor import Controller, LocalData, Snapshot, terminal
 from linear_agent import Store
 from local import PROJECT, main
@@ -32,20 +33,20 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(set(root.iterdir()), existing)
 
         controller.snapshot.message = 'Previous status.'
-        controller.key('p')
+        controller.key('p', can_confirm=True)
         self.assertEqual(controller.display_message, 'Pause watch? y confirms.')
         self.assertFalse(source.flag.exists())
-        controller.key('y')
+        controller.key('y', can_confirm=True)
         self.assertTrue(source.flag.is_file())
         self.assertEqual(controller.message, 'Watch paused.')
-        controller.key('p')
+        controller.key('p', can_confirm=True)
         source.flag.unlink()
         source.flag.touch()
-        controller.key('y')
+        controller.key('y', can_confirm=True)
         self.assertTrue(source.flag.is_file())
         self.assertEqual(controller.message, 'Pause state changed. Try again.')
-        controller.key('p')
-        controller.key('y')
+        controller.key('p', can_confirm=True)
+        controller.key('y', can_confirm=True)
         self.assertFalse(source.flag.exists())
 
     def test_reads_committed_wal_without_waiting_for_writer_or_revealing_labels(self):
@@ -82,6 +83,49 @@ class FloorTest(unittest.TestCase):
         self.assertFalse(controller.detail)
         self.assertEqual(controller.selected, 0)
         self.assertEqual(controller.rows, [before, row])
+
+    def test_ready_excludes_claims_and_unsettled_results(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = Store(root / 'local.sqlite3')
+        board = LocalBoard(store, PROJECT)
+        claims = Claims(store, PROJECT)
+        blocked = []
+        for kind in ('claim', 'pending', 'conflict'):
+            prior = board.add('Prerequisite', ['prior'])
+            direct = board.add('Direct', ['direct'])
+            blocked.append(board.add('Dependent', ['dependent'], [prior]))
+            board.transition(prior, 'Todo', 'Done')
+            for issue in (prior, direct):
+                run = claims.acquire(issue, 'worker-1', 30)
+                if kind != 'claim':
+                    Finals(board, claims, [issue])
+                    store.save('''INSERT INTO factory_final(project, issue, run, target, fingerprint, status)
+                                  VALUES (?,?,?,?,?,?)''', PROJECT, issue, run, 'In Review',
+                               fingerprint(board.read()[issue]), kind)
+                    claims.release(issue, run)
+        ready = board.add('Ready', ['ready'])
+        cards = board.read()
+        controller = Controller(lambda: LocalData(root, PROJECT))
+        controller.update(controller.source.read())
+        rows = {row['id']: row for row in controller.rows}
+        for issue in blocked:
+            card = cards[issue]
+            self.assertEqual(rows[card['identifier']]['waiting'], [cards[card['blockers'][0]]['identifier']])
+        controller.key('\t')
+        self.assertEqual([row['id'] for row in controller.rows], [cards[ready]['identifier']])
+
+    def test_running_requires_confirmed_worker_in_progress(self):
+        controller = Controller(None)
+        row = dict(id='LOCAL-1', state='In Progress', worker='Stale', waiting=[])
+        token = (('fixture',), None)
+        controller.update(Snapshot([row], token))
+        self.assertFalse(controller.running)
+        controller.update(Snapshot([row | {'worker': ''}], token))
+        self.assertFalse(controller.running)
+        controller.update(Snapshot([row | {'worker': 'Worker-1'}], token))
+        controller.key('\t')
+        self.assertTrue(controller.running)
+        self.assertEqual(controller.rows, [])
 
     def test_demo_cannot_mutate_and_runs_without_a_checkout(self):
         source = Mock()
@@ -137,3 +181,36 @@ class FloorTest(unittest.TestCase):
         self.assertTrue(render.call_args.kwargs['running'])
         self.assertTrue(render.call_args.kwargs['demo'])
         screen.addnstr.assert_called_once_with(0, 0, 39 * 'x', 39, 0)
+
+    def test_terminal_refuses_clipped_pause_and_cancels_on_resize(self):
+        for width, resize, confirmed in (
+            (20, False, False), (40, True, False), (40, False, True),
+        ):
+            with self.subTest(width=width, resize=resize):
+                source = Mock()
+                source.read.return_value = Snapshot(token=(('fixture',), None))
+                controller = Controller(lambda: source)
+                controller.update(source.read())
+                screen = Mock()
+                keys = iter(['p', 410, 'y', 'q'] if resize else ['p', 'y', 'q'])
+                current = (8, width)
+
+                def get_key():
+                    nonlocal current
+                    key = next(keys)
+                    if key == 410:
+                        current = (4, 20)
+                    return key
+
+                screen.getmaxyx.side_effect = lambda: current
+                screen.get_wch.side_effect = get_key
+                screen.getyx.return_value = (0, 0)
+                curses = Mock(KEY_RESIZE=410, error=RuntimeError)
+                curses.has_colors.return_value = False
+                terminal(screen, controller, curses, Mock(return_value=[]))
+                if confirmed:
+                    screen.addnstr.assert_called_once_with(0, 0, 'Pause watch? y confirms.'.ljust(39),
+                                                           39, curses.A_REVERSE)
+                    source.toggle.assert_called_once()
+                else:
+                    source.toggle.assert_not_called()
