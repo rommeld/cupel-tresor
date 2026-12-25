@@ -6,13 +6,13 @@ from textwrap import wrap
 
 
 STATES = {
-    'Backlog': ('HOLD', 'dim', 0), 'Todo': ('READY', 'accent', 1),
+    'Backlog': ('HOLD', 'dim', 0), 'Todo': ('TODO', 'accent', 1),
     'In Progress': ('WORK', 'accent', 2), 'In Review': ('REVIEW', 'warn', 3),
     'Done': ('DONE', 'good', 4), 'Canceled': ('CANCELED', 'bad', 0),
     'Duplicate': ('DUPLICATE', 'dim', 0),
 }
 OUTCOMES = {'completed', 'blocked', 'clarification_required', 'failed', 'verification_failed', 'interrupted'}
-FILTERS = {*STATES, 'All', 'Active', 'Ready', 'Blocked', 'Review', 'Needs review', 'Open', 'Waiting', 'Working', 'Closed'}
+FILTERS = {*STATES, 'All', 'Active', 'Blocked', 'Review', 'Needs review', 'Open', 'Waiting', 'Working', 'Closed'}
 
 
 def safe(value, pattern, fallback=''):
@@ -159,7 +159,7 @@ def inspect(screen, y, x, w, h, row, detail):
     label, style, stage = signal(row)
     paths = row.get('paths')
     paths = paths if type(paths) is int and 0 <= paths < 1000000 else 0
-    names = ('READY', 'WORK', 'REVIEW', 'DONE')
+    names = ('TODO', 'WORK', 'REVIEW', 'DONE')
     track = ' > '.join(f'[{name}]' if i == stage else name for i, name in enumerate(names, 1))
     waiting = {task_id(dep) for dep in row.get('waiting', ())}
     deps = dict.fromkeys(task_id(dep) for dep in [*row.get('deps', ()), *row.get('waiting', ())])
@@ -240,6 +240,8 @@ def render(width, height, rows, selected, paused, tick, *, demo=False, detail=Fa
     screen.put(y, x + w - len(badge), badge, 'warn' if paused or demo else 'accent')
     if clean:
         screen.put(y + 1, x, ('! ' + clean).ljust(w), 'highlight', w)
+    if filter_name == 'Ready':
+        filter_name = 'Todo'
     active_filter = filter_name if filter_name in FILTERS else 'Custom'
     done = sum(row.get('state') == 'Done' for row in rows)
     review = sum(row.get('state') == 'In Review' for row in rows)

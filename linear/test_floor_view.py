@@ -58,6 +58,17 @@ class FloorViewTest(unittest.TestCase):
                 self.assertIn(f'[ LOCAL | {badge} ]', text)
                 self.assertIn('No tasks in view.', text)
 
+    def test_todo_labels_do_not_claim_scheduler_readiness(self):
+        rows = [task(1), task(2, waiting=['LOCAL-1'])]
+        for filter_name in ('Todo', 'Ready'):
+            with self.subTest(filter_name=filter_name):
+                text = '\n'.join(plain(render(80, 24, rows, 0, False, 0, filter_name=filter_name)))
+                self.assertIn('view: Todo', text)
+                self.assertRegex(text, r'LOCAL-1 +TODO\b')
+                self.assertRegex(text, r'LOCAL-2 +WAIT\b')
+                self.assertIn('[TODO] > WORK > REVIEW > DONE', text)
+                self.assertNotIn('READY', text)
+
     def test_completed_board_does_not_stretch_panels(self):
         rows = [task(i, state='Done') for i in range(1, 4)]
         lines = plain(render(140, 45, rows, 0, False, 0))
