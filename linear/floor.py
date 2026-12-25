@@ -2,6 +2,7 @@
 
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from functools import cached_property
 import json
 import math
 import os
@@ -141,24 +142,46 @@ class LocalData:
 
 def demo_rows(tick):
     phase = (tick // 12) % 4
-    states = ('Todo', 'In Progress', 'In Review', 'Done')
-    return [dict(id=f'LOCAL-{i}', state=state, worker='Worker-1' if state == 'In Progress' else '',
-                 deps=deps, waiting=deps if phase < 3 else [], paths=i,
+    tasks = [('In Progress', 'Worker-1', ()), ('In Progress', 'Worker-2', ()),
+             ('In Review', '', ()), ('Backlog', '', (1, 3)), ('Done', '', ()), ('Todo', '', (5,)),
+             (('Todo', 'In Progress', 'In Review', 'Done')[phase], 'Worker-3' if phase == 1 else '', ())]
+    return [dict(id=f'LOCAL-{i}', state=state, worker=worker, deps=[f'LOCAL-{dep}' for dep in deps],
+                 waiting=[f'LOCAL-{dep}' for dep in deps if tasks[dep - 1][0] != 'Done'], paths=1 + i % 3,
                  outcome='completed' if state in ('Done', 'In Review') else '',
                  tree=state in ('In Progress', 'In Review', 'Done'))
-            for i, state, deps in ((1, states[phase], []), (2, 'Todo', ['LOCAL-1']))]
+            for i, (state, worker, deps) in enumerate(tasks, 1)]
 
 
 class Controller:
-    def __init__(self, source, demo=False):
-        self.source, self.demo = source, demo
+    def __init__(self, make_source, demo=False):
+        self.make_source, self.demo = make_source, demo
         self.snapshot = Snapshot()
         self.selected = self.filter = self.tick = 0
         self.frozen = self.detail = self.help = False
-        self.simulate = True
         self.pending = None
         self.message = ''
         self.rows = []
+
+    @cached_property
+    def source(self):
+        return self.make_source()
+
+    @property
+    def running(self):
+        return any(row['state'] == 'In Progress' for row in self.all_rows)
+
+    @property
+    def display_message(self):
+        return self.message if self.pending is not None else self.snapshot.message or self.message
+
+    def switch_mode(self):
+        self.demo = not self.demo
+        self.pending = None
+        self.detail = self.help = False
+        self.message = ''
+        self.rows = []
+        self.selected = self.filter = self.tick = 0
+        self.update(Snapshot() if self.demo else self.source.read())
 
     def update(self, snapshot):
         if snapshot.message in ('Local queue changed. Retrying.', 'Local queue unavailable.'):
@@ -172,8 +195,8 @@ class Controller:
     def select_rows(self):
         picked = self.rows[self.selected]['id'] if self.rows else None
         name = FILTERS[self.filter]
-        rows = demo_rows(self.tick) if self.demo else self.snapshot.rows
-        self.rows = [row for row in rows if name == 'All' or
+        self.all_rows = demo_rows(self.tick) if self.demo else self.snapshot.rows
+        self.rows = [row for row in self.all_rows if name == 'All' or
                      (name == 'Waiting' and row['waiting']) or
                      (row['state'] == STATE_FILTERS.get(name) and (name != 'Ready' or not row['waiting']))]
         self.selected = next((i for i, row in enumerate(self.rows) if row['id'] == picked),
@@ -182,7 +205,7 @@ class Controller:
             self.detail = False
 
     def frame(self):
-        if not self.frozen and (not self.demo or self.simulate):
+        if not self.frozen:
             self.tick += 1
             if self.demo:
                 self.select_rows()
@@ -204,6 +227,8 @@ class Controller:
             self.pending = None
         elif key == '?':
             self.help = not self.help
+        elif key == 'd':
+            self.switch_mode()
         elif self.help:
             return True
         elif key == '\t':
@@ -213,11 +238,9 @@ class Controller:
             offset = 1 if key in ('j', 'down') else -1
             self.selected = max(0, min(self.selected + offset, len(self.rows) - 1))
         elif key in ('\n', '\r', 'enter') and self.rows:
-            self.detail = True
+            self.detail = not self.detail
         elif key == ' ':
             self.frozen = not self.frozen
-        elif key == 'd' and self.demo:
-            self.simulate = not self.simulate
         elif key == 'p':
             if self.demo or self.snapshot.token is None:
                 self.message = 'Pause control unavailable.'
@@ -228,7 +251,7 @@ class Controller:
 
 
 def plain(controller):
-    print(('Simulated shift' if controller.demo else 'Local factory floor') +
+    print(('DEMO | Simulated shift' if controller.demo else 'Local factory floor') +
           (' | Paused' if controller.snapshot.paused else ''))
     if controller.snapshot.message:
         print(controller.snapshot.message)
@@ -240,9 +263,9 @@ def terminal(screen, controller, curses, render):
     with suppress(curses.error):
         curses.curs_set(0)
     screen.timeout(250)
-    styles = dict(normal=0, dim=curses.A_DIM, heading=curses.A_BOLD, highlight=curses.A_REVERSE,
+    styles = dict(normal=0, dim=0, heading=curses.A_BOLD, highlight=curses.A_REVERSE,
                   accent=curses.A_BOLD, good=0, warn=curses.A_BOLD, bad=curses.A_BOLD)
-    if curses.has_colors():
+    if 'NO_COLOR' not in os.environ and curses.has_colors():
         for index, (key, color) in enumerate((('accent', curses.COLOR_CYAN), ('good', curses.COLOR_GREEN),
                                                ('warn', curses.COLOR_YELLOW), ('bad', curses.COLOR_RED)), 1):
             with suppress(curses.error):
@@ -260,16 +283,15 @@ def terminal(screen, controller, curses, render):
             animated = now
         height, width = screen.getmaxyx()
         if controller.help:
-            lines = [[(line, 'normal')] for line in ('Factory floor help', 'j/k or arrows: move',
-                     'Enter: detail | Esc: back', 'Tab: filter | Space: freeze',
-                     'p then y: pause/resume watch', 'd: toggle simulation (demo only)', 'q: quit')]
+            label = 'DEMO' if controller.demo else 'LOCAL'
+            lines = [[(line, 'normal')] for line in (f'{label} | Factory floor help', 'Arrows/j/k: move',
+                     'Enter: toggle details | Esc: back', 'Tab: filter | Space: freeze',
+                     'p then y: pause/resume watch (LOCAL only)', 'd: switch LOCAL / DEMO', '? or Esc: close help | q: quit')]
         else:
-            message = controller.snapshot.message or controller.message
-            if controller.demo:
-                message = ('Simulated shift running. ' if controller.simulate else 'Simulated shift stopped. ') + message
-            lines = render(width, height, controller.rows, controller.selected, controller.snapshot.paused,
+            lines = render(max(0, width - 1), height, controller.rows, controller.selected, controller.snapshot.paused,
                            controller.tick, demo=controller.demo, detail=controller.detail,
-                           filter_name=FILTERS[controller.filter], message=message)
+                           filter_name=FILTERS[controller.filter], message=controller.display_message,
+                           running=controller.running)
         screen.erase()
         for y, line in enumerate(lines[:height]):
             x = 0
@@ -288,10 +310,9 @@ def terminal(screen, controller, curses, render):
             return
 
 
-def launch(root, project, demo=False):
-    source = LocalData(root, project)
-    controller = Controller(source, demo)
-    controller.update(Snapshot() if demo else source.read())
+def launch(find_root, project, demo=False):
+    controller = Controller(lambda: LocalData(find_root(), project), demo)
+    controller.update(Snapshot() if demo else controller.source.read())
     if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('TERM') not in (None, '', 'dumb'):
         try:
             import curses

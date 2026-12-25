@@ -3,10 +3,10 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from factory_claims import Claims
-from floor import Controller, LocalData, Snapshot
+from floor import Controller, LocalData, Snapshot, terminal
 from linear_agent import Store
 from local import PROJECT, main
 from local_board import LocalBoard
@@ -21,7 +21,7 @@ class FloorTest(unittest.TestCase):
         board.add('Private dependency title', ['another/path'], [first])
         board.comment(first, 'Private history', 'fixture')
         source = LocalData(root, PROJECT)
-        controller = Controller(source)
+        controller = Controller(lambda: source)
         existing = set(root.iterdir())
         controller.update(source.read())
         self.assertEqual(controller.rows, [
@@ -31,7 +31,9 @@ class FloorTest(unittest.TestCase):
         ])
         self.assertEqual(set(root.iterdir()), existing)
 
+        controller.snapshot.message = 'Previous status.'
         controller.key('p')
+        self.assertEqual(controller.display_message, 'Pause watch? y confirms.')
         self.assertFalse(source.flag.exists())
         controller.key('y')
         self.assertTrue(source.flag.is_file())
@@ -71,6 +73,9 @@ class FloorTest(unittest.TestCase):
         controller.update(Snapshot([before, row]))
         self.assertEqual(controller.selected, 1)
         self.assertTrue(controller.detail)
+        controller.key('enter')
+        self.assertFalse(controller.detail)
+        controller.key('enter')
         controller.key('\x1b')
         controller.key('up')
         controller.key('\t')
@@ -79,21 +84,56 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(controller.rows, [before, row])
 
     def test_demo_cannot_mutate_and_runs_without_a_checkout(self):
-        controller = Controller(None, demo=True)
+        source = Mock()
+        source.read.return_value = Snapshot(token=(('fixture',), None))
+        make_source = Mock(return_value=source)
+        controller = Controller(make_source, demo=True)
         controller.update(Snapshot())
+        original = controller.rows
+        self.assertGreaterEqual(len(original), 6)
+        self.assertEqual({row['worker'] for row in original if row['worker']}, {'Worker-1', 'Worker-2'})
         for key in ('p', 'y', ' '):
             controller.key(key)
         controller.frame()
         self.assertEqual(controller.tick, 0)
-        for key in (' ', 'd'):
-            controller.key(key)
-        controller.frame()
-        self.assertEqual(controller.tick, 0)
+        make_source.assert_not_called()
+        controller.key(' ')
+        for _ in range(12):
+            controller.frame()
+        self.assertNotEqual(controller.rows, original)
+        self.assertEqual([row['id'] for row in controller.rows], [row['id'] for row in original])
+        controller.key('\t')
+        self.assertFalse(any(row['worker'] for row in controller.rows))
+        self.assertTrue(controller.running)
         controller.key('d')
-        controller.frame()
-        self.assertEqual(controller.tick, 1)
+        self.assertFalse(controller.demo)
+        source.read.assert_called_once()
+        controller.key('d')
+        self.assertTrue(controller.demo)
+        self.assertFalse(controller.snapshot.paused)
+        controller.key('p')
+        controller.key('y')
+        source.toggle.assert_not_called()
         self.assertFalse(controller.key('q'))
 
         with patch('local.checkout', side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             self.assertEqual(main(['tui', '--demo']), 0)
-        self.assertEqual(out.getvalue().splitlines()[0], 'Simulated shift')
+        self.assertEqual(out.getvalue().splitlines()[0], 'DEMO | Simulated shift')
+
+    def test_terminal_reserves_last_column_and_passes_unfiltered_activity(self):
+        controller = Controller(None, demo=True)
+        controller.update(Snapshot())
+        controller.key('\t')
+        screen = Mock()
+        screen.getmaxyx.return_value = (10, 40)
+        screen.getyx.return_value = (0, 39)
+        screen.get_wch.return_value = 'q'
+        curses = Mock()
+        render = Mock(return_value=[[(39 * 'x', 'dim')]])
+        with patch.dict('os.environ', {'NO_COLOR': ''}):
+            terminal(screen, controller, curses, render)
+        curses.has_colors.assert_not_called()
+        self.assertEqual(render.call_args.args[:2], (39, 10))
+        self.assertTrue(render.call_args.kwargs['running'])
+        self.assertTrue(render.call_args.kwargs['demo'])
+        screen.addnstr.assert_called_once_with(0, 0, 39 * 'x', 39, 0)

@@ -193,13 +193,14 @@ def operate(args):
     if args.command == 'tui':
         from floor import launch
 
-        common = None
-        if not args.demo:
+        def find_root():
             try:
                 _, common = checkout(args.repo)
             except (OSError, ValueError, WorkerError):
-                pass
-        launch(common / 'tresor-local' if common is not None else None, PROJECT, args.demo)
+                return None
+            return common / 'tresor-local'
+
+        launch(find_root, PROJECT, args.demo)
         return
 
     from local_board import LocalBoard
