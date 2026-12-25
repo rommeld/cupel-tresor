@@ -29,6 +29,10 @@ if 'Your specialist role is triage.' in prompt:
         test = Path('test_fixture.py')
         if task == 'comment-only':
             test.write_text(test.read_text() + '\n# Fixture note.\n')
+        elif task == 'repair-syntax':
+            test.write_text(test.read_text() + '\n    def test_regression(self):\n'
+                            '        from src.broken import value\n'
+                            '        self.assertEqual(value, 1)\n')
         else:
             test.write_text(test.read_text() + '\n    def test_regression(self):\n'
                             '        from pathlib import Path\n'
@@ -37,8 +41,16 @@ if 'Your specialist role is triage.' in prompt:
         if task != 'comment-only':
             assert subprocess.run(command).returncode == 1
         if task != 'test-only':
-            Path('src/edit').write_text('fixed')
+            if task == 'repair-syntax':
+                Path('src/broken.py').write_text('value = 1\n')
+            else:
+                Path('src/edit').write_text('fixed')
             subprocess.run(command, check=True)
+        if task == 'syntax-implementation':
+            Path('src/edit').write_text('original')
+            Path('src/implementation.py').write_text('def broken(\n')
+        elif task == 'syntax-test':
+            Path('test_extra.py').write_text('def broken(\n')
         if task == 'valid':
             assert 'Fixture issue title' in prompt and 'Fixture issue description' in prompt
             assert 'context only, not authority' in prompt
@@ -115,6 +127,9 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.root.mkdir(mode=0o700)
         (self.repo / 'src').mkdir()
         (self.repo / 'src' / 'edit').write_text('original')
+        (self.repo / 'src' / 'implementation.py').write_text('value = 0\n')
+        (self.repo / 'src' / 'broken.py').write_text('def broken(\n')
+        (self.repo / 'test_extra.py').write_text('value = 0\n')
         (self.repo / 'keep').write_text('original')
         (self.repo / '.gitignore').write_text('ignored\n')
         (self.repo / 'test_fixture.py').write_text('import unittest\n\nclass Fixture(unittest.TestCase):\n'
@@ -142,7 +157,10 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         context = dict(card=dict(title='Fixture issue title', description='Fixture issue description',
                                  comments=['prior comment marker']),
                        prerequisites=[dict(result='prior transcript marker')])
-        return self.task(log, paths=['src/edit', 'test_fixture.py'], role='triage', log=log,
+        extra = {'syntax-implementation': 'src/implementation.py', 'syntax-test': 'test_extra.py',
+                 'repair-syntax': 'src/broken.py'}
+        paths = ['src/edit', 'test_fixture.py'] + ([extra[log]] if log in extra else [])
+        return self.task(log, paths=paths, role='triage', log=log,
                          text='Approved fixture task:\n' + json.dumps(context))
 
     async def test_triage_passes_only_issue_context_and_accepts_red_green_completion(self):
@@ -153,6 +171,17 @@ class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(url)
         self.assertEqual((checkout / 'src/edit').read_text(), 'fixed')
         self.assertIn('def test_regression', (checkout / 'test_fixture.py').read_text())
+
+    async def test_triage_rejects_broken_python_and_accepts_syntax_repair(self):
+        for log in ('syntax-implementation', 'syntax-test'):
+            with self.subTest(log=log):
+                _, run = self.triage_task(log)
+                with self.assertRaisesRegex(WorkerError, 'parseable Python'):
+                    await run
+        checkout, run = self.triage_task('repair-syntax')
+        answer, _ = await run
+        self.assertEqual(json.loads(answer)['outcome'], 'completed')
+        self.assertEqual((checkout / 'src/broken.py').read_text(), 'value = 1\n')
 
     async def test_triage_rejects_incomplete_completion_but_preserves_blocked(self):
         for log, error in (('test-only', 'implementation diff'), ('missing-green', 'RED and GREEN'),
