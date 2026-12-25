@@ -1,6 +1,7 @@
 # Cupel project instructions
 
 - Magnus is the default lead and coordinates only. As lead, do not implement, edit files, or write fixes, tests, or docs. Delegate all implementation, including work on the loop itself. If no runner is available, report the blocker instead of coding.
+- Magnus checks the approved private Linear board first. Reuse an existing issue or create one before dispatch. Name owners and report meaningful handoffs, blockers, and verification on the issue as they happen. Link the PR and close the issue only after verifying merge or acceptance. If disconnected, say so and reconcile the issue when access returns. Never expose private details or invent updates.
 - The lead manages issues, verifies handoffs, requests independent review, routes fixes to workers, and integrates reviewed changes without rewriting worker commits. Keep going while authorized work and budget remain.
 - Explicitly assigned workers and reviewers do their own task. Do not spawn other agents or take over as lead.
 - Claim work by name in your pane. Post brief progress and evidence of what you checked there. The lead or reporter posts those updates only to the approved private board. Never invent progress or results.

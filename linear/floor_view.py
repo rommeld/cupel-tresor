@@ -13,6 +13,24 @@ STATES = {
 }
 OUTCOMES = {'completed', 'blocked', 'clarification_required', 'failed', 'verification_failed', 'interrupted'}
 FILTERS = {*STATES, 'All', 'Active', 'Blocked', 'Review', 'Needs review', 'Open', 'Waiting', 'Working', 'Closed'}
+NAMES = ('Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo')
+STATUS = {'working': ('WORK', 'ice'), 'waiting': ('WAITING', 'gold'), 'idle': ('IDLE', 'good'),
+          'offline': ('OFFLINE', 'muted'), 'unknown': ('UNKNOWN', 'muted')}
+BOT = (
+    ('pink', '.-o-.', '/===\\', '[^:^]', '<[=]>', ('<:>', '<*>')),
+    ('ice', ' .Y. ', '.---.', '|o:o|', '.[#].', ('[>]', '[=]')),
+    ('violet', ' \\|/ ', '/~~~\\', '(u.u)', '/[:]\\', ('o-o', '-o-')),
+    ('gold', ' _!_ ', '+---+', '[>_<]', '/[+]\\', ('[+]', '[x]')),
+    ('good', ' :o: ', '.===.', '{0_0}', '=[_]=', ('{=}', '{#}')),
+    ('brand', ' o-o ', '/---\\', '|@.@|', '<[_]>', ('(*)', '(.)')),
+)
+WORDMARK = (
+    '##### ####. ##### .#### .###. ####.',
+    '..#.. #...# #.... #.... #...# #...#',
+    '..#.. ####. ####. .###. #...# ####.',
+    '..#.. #..#. #.... ....# #...# #..#.',
+    '..#.. #...# ##### ####. .###. #...#',
+)
 
 
 def safe(value, pattern, fallback=''):
@@ -55,75 +73,138 @@ class Screen:
             self.lines[y][x + start:x + end] = [(c, style) for c in text[start:end]]
 
     def box(self, y, x, w, h, title):
-        self.put(y, x, '+' + '-' * (w - 2) + '+', 'dim')
-        self.put(y + h - 1, x, '+' + '-' * (w - 2) + '+', 'dim')
         for line in range(y + 1, y + h - 1):
-            self.put(line, x, '|', 'dim')
-            self.put(line, x + w - 1, '|', 'dim')
-        self.put(y, x + 2, ' ' + title + ' ', 'heading', w - 4)
+            self.put(line, x, '|' + ' ' * (w - 2) + '|', 'panel')
+        self.put(y, x, '[ ' + title.ljust(w - 4) + ' ]', 'heading', w)
+        self.put(y + h - 1, x, '+--' + ' ' * (w - 6) + '--+', 'panel')
 
     def runs(self):
         return [[(''.join(cell[0] for cell in run), style) for style, run in groupby(line, key=lambda cell: cell[1])]
                 for line in self.lines]
 
 
-def scenery(screen, y, x, w, h, mode, tick):
-    bottom = y + h - 1
-    motion = tick if mode != 'PAUSED' else 0
-    for row in range(h - 2):
-        for col in range(1, w - 1):
-            if (col * 17 + row * 31) % 61 < 2:
-                screen.put(y + row, x + col, '.', 'dim')
-    if h >= 10:
-        horizon = '._..._...|..._.'
-        screen.put(bottom - 6, x + 1, (horizon * w)[:w - 2], 'dim')
-        screen.put(y + 1, x + w // 2 - 11, '< .  NIGHT SHIFT  . >', 'dim')
-        screen.put(y + 3, x + w // 2 - 7, '::  BAY  01  ::', 'accent')
+def roster(crew, rows, demo):
+    if demo:
+        return 'DEMO CREW / SIMULATED', zip(NAMES, ('working', 'idle', 'working', 'waiting', 'working', 'offline'))
+    known = {}
+    for name, state in crew:
+        if name in NAMES:
+            state = state if state in STATUS else 'unknown'
+            known[name] = state if known.get(name, state) == state else 'unknown'
+    if known:
+        return 'REX CREW / LIVE', ((name, known.get(name, 'unknown')) for name in NAMES)
+    workers = list(dict.fromkeys(worker(row) for row in rows if confirmed(row)))[:6]
+    return 'LOCAL CREW / VISIBLE CLAIMS', [(name, 'working') for name in workers] + [('', '')] * (6 - len(workers))
 
-    left, right = x + 3, x + w - 20
-    for col in (left + 3, left + 10):
-        screen.put(bottom - 6, col, '_||_', 'accent')
-        screen.put(bottom - 5, col, '|==|', 'dim')
-        screen.put(bottom - 4, col, '|  |', 'dim')
-        puff = ('  .', ' .o', ' oO', '  ~')[(motion // 2 + col) % 4]
-        if h >= 8:
-            screen.put(bottom - 7, col + 1, puff if mode != 'PAUSED' else '  .', 'dim')
-        elif mode != 'PAUSED':
-            screen.put(bottom - 6, col + 4, puff, 'dim')
-        if h >= 10 and mode != 'PAUSED':
-            screen.put(bottom - 8, col + 2 + motion // 4 % 3, ' . o', 'dim')
 
-    screen.put(bottom - 3, left, '.--------------.', 'accent')
-    screen.put(bottom - 2, left, '|:: BOILER     |', 'dim')
-    lamp = 'warn' if mode == 'PAUSED' else 'good' if mode == 'RUNNING' else 'accent'
-    screen.put(bottom - 2, left + 12, '*' if motion % 8 < 6 else 'o', lamp)
-    screen.put(bottom - 5, right, '+----[ GANTRY ]-+', 'accent')
-    screen.put(bottom - 4, right, r'|    \     /    |', 'dim')
-    hook = right + 6 + (motion // 2 % 6 if mode == 'RUNNING' else 3)
-    screen.put(bottom - 4, hook, '|', 'warn')
-    screen.put(bottom - 3, hook - 1, '<J>', 'warn')
-    screen.put(bottom - 2, right, '| [__]     [__] |', 'dim')
+def sky(screen, y, x, w, tick):
+    scale = 2 if w >= 114 else 1
+    span = len(WORDMARK[0]) * scale
+    middle = x + (w - span) // 2
+    for line, pixels in enumerate(WORDMARK):
+        for i, pixel in enumerate(pixels):
+            if pixel == '#':
+                screen.put(y + line, middle + i * scale, '#' * scale, 'ice' if line < 2 else 'brand')
+        for i in range(2, w - 2):
+            if not middle - 2 <= x + i <= middle + span + 1 and (19 * i + 37 * line) % 71 < 3:
+                screen.put(y + line, x + i, '+' if (tick // 6 + i) % 5 == 0 else '.', 'muted')
+    screen.put(y + 3, x + 4, ' _||_  _||_', 'violet')
+    screen.put(y + 4, x + 4, ' |::|  |::|', 'muted')
+    screen.put(y + 4, x + w - 23, r' _/|_/|_/|_ [::]   ', 'violet')
+    screen.put(y + 5, x + 1, ('._...__.._' * w)[:w - 2], 'muted')
+    screen.put(y + 5, x + w // 2 - 8, '  NIGHT SHIFT  ', 'gold')
 
-    start = left + 17
-    for col in range(start, right - 13, 9):
-        screen.put(bottom - 5, col, '  /|     ', 'accent')
-        screen.put(bottom - 4, col, '_/ |_____', 'accent')
-        screen.put(bottom - 3, col, '|[=][=] :', lamp)
-        screen.put(bottom - 2, col, '|_______:', 'dim')
-        if mode == 'RUNNING' and (col // 9 + motion // 3) % 4 == 0:
-            screen.put(bottom - 3, col + 2, '*', 'warn')
 
-    rail = '=:=:' if mode == 'PAUSED' else '=>=>' if mode == 'RUNNING' else '=-=-'
-    phase = motion % len(rail) if mode == 'RUNNING' else 0
-    screen.put(bottom - 1, x + 1, ('[' + (rail * w)[phase:phase + w - 4] + ']'), 'accent')
-    if mode == 'RUNNING':
-        col = x + 2 + motion % (w - 8)
-        screen.put(bottom - 1, col, '[::]', 'warn')
-    face = {'RUNNING': 'o_o', 'PAUSED': '-_-', 'IDLE': '._.'}[mode]
-    screen.put(bottom - 3, right - 8, '/---\\', 'good')
-    screen.put(bottom - 2, right - 8, f'|{face}|', lamp)
-    screen.put(bottom, x + 1, ('-' * (w - 2)), 'dim')
-    screen.put(bottom, x + 3, '[ 01 / CONVEYOR ]', 'accent')
+def slab(screen, y, left, width, depth):
+    shift = 2 * depth
+    screen.put(y - depth, left + shift, '.' + '_' * (width - 2) + '.', 'ice')
+    for level in range(1, depth):
+        edge = left + shift - 2 * level
+        screen.put(y - depth + level, edge, '/ ' + '.' * (width - 4) + ' /' + ':|' * level, 'muted')
+    screen.put(y, left, '+' + '=' * (width - 2) + '+', 'ice')
+    for line in range(3):
+        face = ':' * (shift - line) + '/'
+        screen.put(y + line, left + width, face, 'violet')
+
+
+def conveyor(screen, y, x, w, rise, mode, tick):
+    rail = {'RUNNING': '>:', 'IDLE': '.:', 'PAUSED': '=:'}[mode]
+    style = 'ice' if mode == 'RUNNING' else 'violet'
+    ends = [i * w // (rise + 1) for i in range(rise + 2)]
+    for step, (left, right) in enumerate(zip(ends, ends[1:])):
+        line = y - step
+        span = right - left - 1
+        screen.put(line, x + left, '/' + (rail * w)[:span], style)
+        screen.put(line + 1, x + left, ' \\' + '_' * (span - 1), 'violet')
+    for i in range(3):
+        at = (w * i // 3 + 4 + (tick if mode == 'RUNNING' else 0)) % w
+        step = next(j for j, right in enumerate(ends[1:]) if at < right)
+        at = min(ends[step + 1] - 4, max(ends[step] + 1, at))
+        screen.put(y - step, x + at, '[#]', 'gold' if mode == 'RUNNING' else 'muted')
+    if rise == 2:
+        offset = tick % 3 if mode == 'RUNNING' else 0
+        screen.put(y - rise, x + w - 5 - offset, '[#]', 'gold' if mode == 'RUNNING' else 'muted')
+
+
+def crew_deck(screen, y, x, w, h, label, people, mode, tick):
+    screen.put(y, x, ' ' + label.ljust(w - 2) + ' ', 'brand', w)
+    if w >= 56:
+        screen.put(y, x + w - 19, ' BAY 01 // DOCKS ', 'key')
+    compact = 4 <= h <= 16
+    projected = h >= 4
+    if projected:
+        conveyor(screen, y + h - 2, x + 1, w - 2, 2 if compact else 4, mode, tick)
+    if h >= 23:
+        crossover = y + (h + 5) // 2
+        conveyor(screen, crossover, x + w // 12, 5 * w // 6, 3, mode, tick + w // 3)
+    plaques = []
+    for i, (name, state) in enumerate(people):
+        status, lamp = STATUS[state] if state else ('EMPTY', 'muted')
+        hue, antenna, head, eyes, body, props = BOT[i]
+        phase = (tick // 2 + i) % 4
+        if state == 'waiting':
+            eyes = eyes[0] + ('? ?' if phase == 1 else '?.?') + eyes[-1]
+        elif state in ('offline', 'unknown'):
+            eyes, hue = eyes[0] + ('x_x' if state == 'offline' else '-?-') + eyes[-1], 'muted'
+        elif state == 'idle' and phase == 3:
+            eyes = eyes[0] + '-_-' + eyes[-1]
+        name = name or f'Dock {i + 1}'
+        if projected:
+            front, bay = divmod(i, 3)
+            width, depth = (max(11, w // 8 + 1), 2) if compact else (w // 7 + 1, 3)
+            if len(name) > width - 2:
+                name = f'Job {i + 1}'
+            center = x + (2 * bay + 1) * w // 6 + (w // 12 if not front else -(w // 12 + 4))
+            if compact:
+                level = 4 - (bay > 0) if not front else min(h - 3, 8 + (h - 11) // 2) - (bay == 1)
+            else:
+                level = h - 5 - (bay == 1) if front else 7 - bay
+            floor = y + level
+            left = max(x + 1, min(x + w - width - 2 * depth - 2, center - width // 2))
+            center = left + width // 2
+            slab(screen, floor, left, width, depth)
+            plaques.extend(((floor + 1, left, width, name, hue if state else 'muted'),
+                            (floor + 2, left, width, status, lamp)))
+            art = (head, eyes) if compact else (antenna, head, eyes, body)
+            if not state:
+                art = ('.___.', '|   |')
+            for line, part in enumerate(art, floor - len(art)):
+                screen.put(line, center - len(part) // 2 - 1, part, hue if state else 'muted')
+            prop = props[phase % 2] if state == 'working' else props[0] if state else '[ ]'
+            if not compact:
+                screen.put(floor - 2, center + 4, '/[]\\', 'violet')
+            screen.put(floor - 1, center + 3, '/' + prop + '/', lamp)
+            continue
+        else:
+            left, right = x + i * w // 6, x + (i + 1) * w // 6
+            width, text_y = right - left, y + 1
+        if len(name) > width:
+            name = f'Job {i + 1}'
+        screen.put(text_y, left + (width - len(name)) // 2, name, hue if state else 'muted')
+        screen.put(text_y + 1, left + (width - len(status)) // 2, status, lamp)
+    for line, left, width, text, style in plaques:
+        screen.put(line, left, '|' + ' ' * (width - 2) + '|', 'panel')
+        screen.put(line, left + (width - len(text)) // 2, text, style)
 
 
 def tasks(screen, y, x, w, h, rows, selected):
@@ -133,7 +214,7 @@ def tasks(screen, y, x, w, h, rows, selected):
     span = f'{first + 1}-{first + len(excerpt)}/{len(rows)}' if excerpt else '0/0'
     screen.box(y, x, w, h, 'DISPATCH  ' + span)
     state_col, crew_col = (15, 25) if w < 42 else (17, 29)
-    for column, heading in ((2, 'TASK'), (state_col, 'STATE'), (crew_col, 'CREW')):
+    for column, heading in ((2, 'TASK'), (state_col, 'STATE'), (crew_col, 'CLAIM')):
         screen.put(y + 1, x + column, heading, 'dim', w - column - 2)
     if not excerpt:
         screen.put(y + 2, x + 2, 'No tasks in view.', 'dim', w - 4)
@@ -142,12 +223,12 @@ def tasks(screen, y, x, w, h, rows, selected):
         chosen = i == selected
         label, style, _ = signal(row)
         if chosen:
-            screen.put(line, x + 1, ' ' * (w - 2), 'highlight')
+            screen.put(line, x + 1, ' ' * (w - 2), 'selected')
         screen.put(line, x + 2, f'{">" if chosen else " "} {task_id(row.get("id"))}',
-                   'highlight' if chosen else 'normal', state_col - 3)
-        screen.put(line, x + state_col, label, 'highlight' if chosen else style, crew_col - state_col - 1)
+                   'selected' if chosen else 'normal', state_col - 3)
+        screen.put(line, x + state_col, label, 'selected' if chosen else style, crew_col - state_col - 1)
         screen.put(line, x + crew_col, worker(row) or '-',
-                   'highlight' if chosen else 'dim', w - crew_col - 2)
+                   'selected' if chosen else 'dim', w - crew_col - 2)
 
 
 def inspect(screen, y, x, w, h, row, detail):
@@ -179,7 +260,7 @@ def inspect(screen, y, x, w, h, row, detail):
     lines = [
         (f'{task_id(row.get("id"))} / {status}', style),
         (track if w >= 34 else '>'.join(f'[{n[0]}]' if i == stage else n[0] for i, n in enumerate(names, 1)), style),
-        (f'Crew: {worker(row) or "none"}   Paths: {paths}', 'normal'),
+        (f'Claim: {worker(row) or "none"}   Paths: {paths}', 'normal'),
         (f'Last: {outcome}   Tree: {"yes" if row.get("tree") else "no"}', 'dim'),
         (action, 'warn' if waiting or state == 'In Review' else 'accent'),
     ]
@@ -201,11 +282,33 @@ def inspect(screen, y, x, w, h, row, detail):
             screen.put(y + i, x + w - 8, part, 'good' if state == 'Done' else 'accent')
 
 
+def keycaps(screen, y, x, w):
+    primary = (('Arrows/j/k', 'move'), ('Enter', 'details'), ('Tab', 'filter'))
+    secondary = (('p', 'pause/resume (confirm)'), ('d', 'local/demo'), ('Space', 'freeze'), ('?', 'help'), ('q', 'quit'))
+    if w < 78:
+        secondary = (('p', 'confirm'), ('d', 'demo'), ('Space', 'freeze'), ('?', 'help'), ('q', 'quit'))
+    if w < 54:
+        primary = (('j/k', 'move'), ('Enter', 'details'), ('Tab', 'filter'))
+        secondary = (('p', 'confirm'), ('d', 'demo'), ('Space', 'freeze'), ('?', ''), ('q', ''))
+    if w < 41:
+        secondary = (('p', 'pause'), ('d', 'demo'), ('Space', 'freeze'), ('?', ''), ('q', ''))
+    for line, items in enumerate((primary, secondary), y):
+        at = 0
+        for key, label in items:
+            cap = f'[{key}]'
+            screen.put(line, x + at, cap, 'key', w - at)
+            at += len(cap)
+            if label:
+                screen.put(line, x + at, ' ' + label, 'muted', w - at)
+                at += len(label) + 1
+            at += 1
+
+
 def render(width, height, rows, selected, paused, tick, *, demo=False, detail=False, filter_name='All', message='',
-           running=None):
-    """Use confirmed unfiltered activity when supplied; counters describe visible rows."""
+           running=None, crew=()):
+    """Crew telemetry is separate from local queue activity; counters describe visible rows."""
     screen = Screen(width, height)
-    w, h = min(width, 112), min(height, 46)
+    w, h = min(width, 140), min(height, 54)
     x, y = (width - w) // 2, (height - h) // 2
     active = sum(map(confirmed, rows))
     mode = 'PAUSED' if paused else 'RUNNING' if (active if running is None else running) else 'IDLE'
@@ -228,16 +331,22 @@ def render(width, height, rows, selected, paused, tick, *, demo=False, detail=Fa
             screen.put(y + h - 1, x, 'j/k move  ? help  q quit', 'dim', w)
         return screen.runs()
 
-    art = min(13, 7 + max(0, h - 24) // 2) if w >= 60 and h >= 21 else 0
     header = 2 + bool(clean)
+    full = w >= 72 and h >= 23 and not (detail and h < 30)
+    skyline = 6 if full and w >= 86 and h >= 33 else 0
+    deck = (h - header - skyline - 3 - (9 if detail and h >= 24 else 8) if full else
+            3 if w >= 48 and h >= 16 else 0)
+    if full and deck < 11:
+        deck = 11
+    art = deck + skyline
     available = h - header - art - 3
     wanted = (min(13, 9 + len(row.get('deps', ())) // max(1, (w - 4) // 22)) if detail and row else
               max(len(rows) + 3, 8 if w >= 72 and row and not detail else 4))
     area = min(available, wanted)
     y = (height - (header + art + area + 3)) // 2
     title = ' CUPEL TRESOR / SHIFT FLOOR ' if w >= 48 else ' SHIFT FLOOR '
-    screen.put(y, x, title, 'heading', w - len(badge))
-    screen.put(y, x + w - len(badge), badge, 'warn' if paused or demo else 'accent')
+    screen.put(y, x, title.ljust(w), 'brand', w)
+    screen.put(y, x + w - len(badge), badge, 'gold' if paused or demo else 'ice')
     if clean:
         screen.put(y + 1, x, ('! ' + clean).ljust(w), 'highlight', w)
     if filter_name == 'Ready':
@@ -251,10 +360,14 @@ def render(width, height, rows, selected, paused, tick, *, demo=False, detail=Fa
     counter = y + header - 1
     screen.put(counter, x, counts, 'dim', w - len(meter) - 2 if w >= 72 else w)
     if w >= 72:
-        screen.put(counter, x + w - len(meter), meter, 'good' if done else 'dim')
+        screen.put(counter, x + w - len(meter), meter, 'good' if done else 'muted')
 
-    if art:
-        scenery(screen, y + header, x, w, art, mode, tick)
+    motion = 0 if paused else tick
+    if skyline:
+        sky(screen, y + header, x, w, motion)
+    if deck:
+        label, people = roster(crew, rows, demo)
+        crew_deck(screen, y + header + skyline, x, w, deck, label, people, mode, motion)
     top = y + header + art
     if detail:
         inspect(screen, top, x, w, area, row, True)
@@ -265,11 +378,5 @@ def render(width, height, rows, selected, paused, tick, *, demo=False, detail=Fa
     else:
         tasks(screen, top, x, w, area, rows, selected)
     footer = top + area
-    screen.put(footer, x, '-' * w, 'dim')
-    first = 'Arrows/j/k move | Enter details toggle | Tab filter' if w >= 52 else 'j/k move  Enter details  Tab filter'
-    second = ('p pause/resume (confirm) | d local/demo | Space freeze | ? help | q quit' if w >= 71 else
-              'p confirm | d demo | Space freeze | ? help | q quit' if w >= 51 else
-              'p confirm d demo Space freeze ? q')
-    screen.put(footer + 1, x, first, 'accent', w)
-    screen.put(footer + 2, x, second, 'dim', w)
+    keycaps(screen, footer + 1, x, w)
     return screen.runs()
