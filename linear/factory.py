@@ -660,6 +660,10 @@ class Shift:
         return dict(version=1, outcome=outcome, reason=reason), None
 
     def finish(self, card, run, revision, result, artifact):
+        self.stage_result(card, run, revision, result, artifact)
+        self.finals.flush()
+
+    def stage_result(self, card, run, revision, result, artifact):
         issue = card['id']
         if not self.claims.valid('lead', self.lead) or not self.claims.valid(issue, run):
             raise WorkerError('Lost claim. Inspect before reconciling.')
@@ -675,7 +679,6 @@ class Shift:
         target = 'In Review' if result['outcome'] == 'completed' else 'Backlog'
         self.finals.stage(card, run, target, result['outcome'], result.get('peer'),
                           record=(self.goal, self.repo, revision, artifact))
-        self.finals.flush()
 
     async def run(self):
         with self.leadership():
@@ -696,12 +699,12 @@ class Shift:
             await self.board_write(self.finals.flush)
             await asyncio.to_thread(self.reporter.flush, strict=False)
             jobs = {}
-            offline = False
             try:
                 async with asyncio.TaskGroup() as group:
                     while True:
                         if not self.claims.renew('lead', self.lead, self.timeout + 180):
                             raise WorkerError('Lost project leadership.')
+                        self.settle_completed(jobs)
                         try:
                             cards = await asyncio.to_thread(self.read_board)
                             if not open_goal(cards.get(self.goal)):
@@ -713,50 +716,42 @@ class Shift:
                                     raise WorkerError('Goal not visible.')
                                 return 'Goal closed or no longer visible.'
                             self.discover(cards)
-                            for job, (card, run, revision) in list(jobs.items()):
-                                if not job.done():
-                                    continue
-                                await self.settle(job, card, run, revision)
-                                del jobs[job]
+                            if self.finals.pending():
+                                await self.board_write(self.finals.flush)
                                 cards = await asyncio.to_thread(self.read_board)
                                 if not open_goal(cards.get(self.goal)):
-                                    break
-                            if not open_goal(cards.get(self.goal)):
-                                continue
+                                    continue
                             ready, summary = self.queue(cards)
                             await asyncio.to_thread(self.summarize, cards, summary)
                             if ready and not self.stopped():
                                 await self.dispatch(group, jobs, cards, ready)
-                            offline = False
                         except (WorkerError, OSError):
-                            if not jobs or (offline and all(job.done() for job in jobs)):
+                            if not jobs:
                                 raise
-                            offline = True
+                            await asyncio.wait(jobs, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                            continue
                         if not jobs:
                             return summary
-                        if offline:
-                            running = {job for job in jobs if not job.done()}
-                            if running:
-                                await asyncio.wait(running, timeout=1, return_when=asyncio.FIRST_COMPLETED)
-                            else:
-                                await asyncio.sleep(0.1)
-                        else:
-                            await asyncio.wait(jobs, timeout=self.interval, return_when=asyncio.FIRST_COMPLETED)
+                        await asyncio.wait(jobs, timeout=self.interval, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                for card, run, _ in jobs.values():
-                    self.interrupt(card['id'], run)
+                try:
+                    self.settle_completed(jobs)
+                finally:
+                    for card, run, _ in jobs.values():
+                        self.interrupt(card['id'], run)
 
-    async def settle(self, job, card, run, revision):
-        issue = card['id']
-        if not job.cancelled() and self.claims.valid(issue, run):
+    def settle_completed(self, jobs):
+        # Stage locally before any board calls, including when shutdown skips the next scan.
+        for job, (card, run, revision) in list(jobs.items()):
+            if not job.done():
+                continue
             try:
-                await self.board_write(self.finish, card, run, revision, *job.result())
+                if not job.cancelled() and job.exception() is None:
+                    self.stage_result(card, run, revision, *job.result())
             except (WorkerError, OSError):
                 pass
-            else:
-                if issue not in self.finals.conflicts():
-                    return
-        self.interrupt(issue, run)
+            self.interrupt(card['id'], run)
+            del jobs[job]
 
     def interrupt(self, issue, run):
         # Preserve ownership for inspection, but make an abandoned lease reconcilable now.
