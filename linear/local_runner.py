@@ -17,6 +17,10 @@ import uuid
 
 from factory_outcome import CONTRACT, parse
 from linear_agent_worker import Stopped, WorkerError
+import triage
+
+
+INVALID_PYTHON = object()
 
 
 def git(checkout, *args):
@@ -45,18 +49,20 @@ def source_signature(file, path):
     limit = 1024 * 1024
     file.seek(0)
     data = file.read(limit + 1)
+    python = path.suffix.lower() == '.py'
     if len(data) > limit or b'\0' in data:
-        return None
-    if path.suffix.lower() == '.py':
+        return INVALID_PYTHON if python else None
+    if python:
         try:
             tree = ast.parse(data)
+            compile(tree, '<triage>', 'exec', dont_inherit=True)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                     if ast.get_docstring(node, clean=False) is not None:
                         del node.body[0]
             return ast.dump(tree) if tree.body else None
         except (SyntaxError, ValueError, RecursionError):
-            return None
+            return INVALID_PYTHON
     lines = tuple(line for raw in data.splitlines() if (line := raw.strip())
                   and not line.startswith((b'#', b'//', b'/*', b'*/', b'* ', b'-- ', b'; ')))
     return lines or None
@@ -113,12 +119,6 @@ def head_log(checkout, revision):
     return git(checkout, 'reflog', 'show', '--format=%H', 'HEAD')
 
 
-def test_path(path):
-    import triage
-    # Accept both versions of the classifier during integration.
-    return (getattr(triage, 'is_test', None) or triage._regression)(path)
-
-
 def validate(checkout, revision, original, log, scopes, *, exact=False):
     private_directory(checkout.parent)
     current = snapshot(checkout, scopes if exact else ())
@@ -137,10 +137,11 @@ def validate(checkout, revision, original, log, scopes, *, exact=False):
     check_paths(PurePosixPath(os.fsdecode(path)) for path in staged.split(b'\0') if path)
     contents = {path for path in changed if original.get(path, (None,) * 3)[2] !=
                 current.get(path, (None,) * 3)[2]}
-    regression = any(test_path(path) and path in current and current[path][2] is not None for path in contents)
-    implementation = any(not test_path(path) and path.suffix.lower() not in ('.md', '.rst', '.txt')
+    regression = any(triage.is_test(path) and path in current and current[path][2] is not None for path in contents)
+    implementation = any(not triage.is_test(path) and path.suffix.lower() not in ('.md', '.rst', '.txt')
                          for path in contents)
-    return sorted(map(str, changed)), regression, implementation
+    invalid_python = any(path in current and current[path][2] is INVALID_PYTHON for path in changed)
+    return sorted(map(str, changed)), regression, implementation, invalid_python
 
 
 def triage_context(text):
@@ -231,7 +232,7 @@ class LocalRunner:
             is_triage = role == 'triage'
             paths = [str(p) for p in scopes]
             if is_triage:
-                if PurePosixPath('.') in scopes or not any(map(test_path, scopes)):
+                if PurePosixPath('.') in scopes or not any(map(triage.is_test, scopes)):
                     raise WorkerError('Triage requires explicit file paths including a test file.')
                 if not isinstance(event.get('log'), str):
                     raise WorkerError('Triage requires a sanitized log.')
@@ -257,7 +258,6 @@ class LocalRunner:
             if is_triage:
                 if any((checkout / path).is_dir() for path in scopes):
                     raise WorkerError('Triage requires explicit file paths, not directories.')
-                import triage
                 task = triage.prompt(event['log'], paths) + triage_context(event['text'])
             remember(identity)
             prompt = (
@@ -274,12 +274,14 @@ class LocalRunner:
                 active()
                 await turn(self.cupel, checkout, trajectory, prompt, cancelled)
                 active()
-                changed, regression, implementation = await asyncio.to_thread(
+                changed, regression, implementation, invalid_python = await asyncio.to_thread(
                     validate, checkout, revision, original, log, scopes, exact=is_triage)
                 active()
                 answer, parsed = result(trajectory)
                 if is_triage:
                     if parsed['outcome'] == 'completed':
+                        if invalid_python:
+                            raise WorkerError('Triage completion requires parseable Python in changed files.')
                         if not regression:
                             raise WorkerError('Triage completion requires a nonempty regression test diff.')
                         if not implementation:
