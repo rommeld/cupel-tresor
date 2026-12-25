@@ -73,11 +73,19 @@ Keep only approved `tasks` and replace `.` scopes with specific files or directo
 
 For new work, add acceptance criteria to the goal and configure at least one milestone. Run `factory plan` instead of `factory run`. Review the proposal under `state`; after human approval, run `factory apply "$proposal_filename"` with the printed basename. Review the returned `tasks` mapping before adding it to the config. After interruption, inspect human changes before retrying the same file. A card moved back to unchanged Backlog can look like an interrupted apply.
 
-Set `factory.mode` to `patch` only for approved edits. Inspect the privately saved patch and base revision after independent review. In a clean checkout at that revision run `git apply --check -p2 "$patch_file"` and test in unprivileged CI before accepting. The factory does not publish, merge, or mark issues Done.
+For approved edits, set `factory.mode` to `patch`. Set `factory.verify` to an object with a pinned `image` digest, `timeout` in seconds and `commands` such as `[["python3","-m","unittest"]]`. Checks run without a network against a read-only checkout. Use `/tmp` for build output. `repairs` allows up to three additional attempts after failed verification, default zero. Each attempt reserves two turns.
+
+## Leave a shift running
+
+Set `factory.watch` to `true` and restart `serve`, or run `factory watch` separately. Use one watcher. It checks every `watch_seconds` (default 120) without idle model requests. `auto_backlog: true` admits untried, explicitly listed Backlog tasks. Optional `child_paths` preauthorizes **all** direct Todo children under the goal within those paths. Enable it only on a trusted board.
+
+For phone alerts, subscribe to a separate private issue in the same project, enable Linear mobile notifications for comments, and set `factory.alert_issue` to its UUID. Alerts contain fixed status only. An optional `alert_url_file` points to an operator-owned file with mode `0600` containing an HTTPS webhook for outages. Verify delivery on a scratch task before relying on alerts.
+
+On Linux, adapt [the service](cupel-tresor.service) to the dedicated account, Python 3.11+ and state directory. Install it under `/etc/systemd/system/` and run `systemctl daemon-reload` then `systemctl enable --now cupel-tresor`. Do not run a second bridge.
 
 Run the following actions with `python3 linear/linear_agent.py "$config" factory`:
 
-- `pause` stops dispatch and signals workers. Let the shift exit before `resume`, then preview again.
+- `pause` stops dispatch and signals workers. Check `preview` before `resume`. A watcher resumes on its next scan.
 - `flush` retries pending comments without rerunning work. If an issue moved, inspect the queue privately instead of widening access. Flush before changing projects. Use a separate config per project and rerun preflight and setup.
 - After a crash, inspect `preview`, the board, and private artifacts. Run `reconcile "$run_uuid"` after the claim expires. Interrupted In Progress cards return to Backlog; requeue manually after inspection.
 
@@ -85,4 +93,6 @@ Remove `factory` and restart `serve` to disable the reporter. Revoke the private
 
 ## Enable draft PRs separately
 
-After the pilot, use a private repository and dedicated fork with protected default branches. Give `github_upstream_token_file` pull-request write access without contents write access. Give `github_fork_token_file` contents write access only on the fork. Set `fork` in the allowlist entry, set `implementation_users` to authorized user UUIDs, and enable `pr_enabled` and `review_enabled`. Restart the bridge. The authorized user delegates the issue and sends `/implement example/code task` in the session. The bridge rechecks delegation before publishing. Require human review and unprivileged CI. Do not run deployment or secret-bearing workflows on unreviewed changes. After an interruption inspect the fork and draft list before retrying; Stop cannot undo a write.
+Use a private repository and dedicated private fork with protected default branches. Give `github_upstream_token_file` pull-request write access without contents write access. Give `github_fork_token_file` contents write access only on the fork. Set `fork` in the allowlist entry, `implementation_users` to authorized user UUIDs, and enable `pr_enabled` and `review_enabled`. Restart the bridge.
+
+Delegate the In Review issue to Cupel. An authorized user sends `/promote RUN_UUID` in that session to publish the verified bytes. `/implement` creates a different proposal. Require human review and unprivileged CI. Never deploy or expose secrets to unreviewed code. After an interrupted write inspect the fork and drafts before retrying. The factory never merges or marks work Done.

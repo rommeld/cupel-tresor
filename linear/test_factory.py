@@ -44,6 +44,110 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
     def revision(self, repo):
         return 'a' * 40
 
+    async def test_watcher_backs_off_recovers_and_sends_one_private_alert(self):
+        self.options.update(tasks={self.a: ['src']}, watch_seconds=30, alert_issue=self.extra)
+        stop, delays = asyncio.Event(), []
+        original = self.board.read
+
+        def disconnected():
+            raise WorkerError('unavailable')
+
+        async def run(event, *args):
+            self.calls.append(event['issue'])
+            return json.dumps(dict(version=1, outcome='clarification_required', question='Private question?')), None
+
+        async def tick(seconds):
+            delays.append(seconds)
+            if len(delays) == 1:
+                self.board.read = original
+            if len(delays) == 4:
+                stop.set()
+
+        self.board.read = disconnected
+        await self.shift(run).watch(stop, sleep=tick)
+        self.assertEqual(delays, [60, 30, 30, 30])
+        self.assertEqual(self.calls, [self.a])
+        self.assertEqual(self.board.cards[self.a]['state'], 'Backlog')
+        self.assertNotIn('Private question', str(self.board.messages))
+        self.assertEqual(sum('blocked' in msg for msg in self.board.cards[self.extra]['comments']), 1)
+
+    async def test_worker_outcomes_require_valid_evidence(self):
+        for answer in ('{}', '{', '{"version":1,"outcome":"completed","evidence":""}',
+                       '{"version":1,"outcome":"blocked","peer":"unknown","reason":"wait"}',
+                       '{"version":1,"outcome":"verification_failed","reason":"failed check"}',
+                       '{"version":1,"outcome":"failed","reason":"failed task"}'):
+            with self.subTest(answer=answer):
+                async def run(*args):
+                    return answer, None
+
+                issue = self.board.add('Invalid')
+                self.options.update(tasks={issue: ['src']}, turn_limit=10)
+                await self.shift(run).run()
+                self.assertEqual(self.board.cards[issue]['state'], 'Backlog')
+                self.assertEqual(self.board.cards[issue]['blockers'], [])
+                self.assertEqual(self.claims.active(), [])
+
+    async def test_watch_wakes_for_new_approved_child_and_waits_for_review(self):
+        self.options.update(tasks={}, child_paths=['src'], workers=1)
+        async def run(event, *args):
+            self.calls.append(event['issue'])
+            return json.dumps(dict(version=1, outcome='completed', evidence='Checked src/colors.py')), None
+
+        shift = self.shift(run)
+        stop = asyncio.Event()
+        sleeps, notices = [], []
+        shift.alerts = SimpleNamespace(update=lambda reasons: notices.append(set(reasons)))
+
+        async def tick(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                self.assertEqual(self.claims.spent(), 0)
+                self.board.cards[self.a]['parent'] = self.goal
+            elif len(sleeps) == 2:
+                self.assertEqual(self.board.cards[self.a]['state'], 'In Review')
+                self.board.cards[self.a]['state'] = 'Done'
+                self.board.cards[self.b].update(parent=self.goal, blockers=[self.a])
+            else:
+                stop.set()
+
+        await shift.watch(stop, sleep=tick)
+        self.assertEqual(self.calls, [self.a, self.b])
+        self.assertIn({'review'}, notices)
+        self.assertEqual(self.claims.spent(), 2)
+        self.assertFalse(self.claims.active())
+
+    async def test_dependent_receives_completed_evidence_and_later_input_after_restart(self):
+        self.options['tasks'].pop(self.d)
+        self.options['turn_limit'] = 3
+        async def run(event, *args):
+            self.calls.append(event)
+            return json.dumps(dict(version=1, outcome='completed', evidence='finding-' + event['issue'])), None
+
+        await self.shift(run).run()
+        for issue in (self.a, self.b):
+            self.board.cards[issue]['state'] = 'Done'
+            self.board.cards[issue]['comments'].append('Approved with correction')
+        await self.shift(run).run()
+        prompt = self.calls[-1]['text']
+        self.assertEqual(self.calls[-1]['issue'], self.c)
+        for issue in (self.a, self.b):
+            self.assertIn('finding-' + issue, prompt)
+        self.assertIn('Approved with correction', prompt)
+        self.assertNotIn(self.extra, prompt)
+
+    async def test_unverified_answer_never_advances_or_auto_retries(self):
+        self.options.update(tasks={self.a: ['src']}, auto_backlog=True)
+        async def run(event, *args):
+            self.calls.append(event)
+            return 'I cannot verify this. I need more information.', None
+
+        self.board.cards[self.a]['state'] = 'Backlog'
+        for _ in range(2):
+            await self.shift(run).run()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.board.cards[self.a]['state'], 'Backlog')
+        self.assertIn('BLOCKED', self.board.cards[self.a]['comments'][-1])
+
     def test_setup_resolves_a_goal_without_writing_or_starting_workers(self):
         api = GraphFixture()
         api.issues[PARENT]['identifier'] = 'LAB-1'
@@ -68,7 +172,7 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
                 both.set()
             await asyncio.wait_for(both.wait(), 2)
             self.assertFalse(cancelled())
-            return 'Check passed in fixture', None
+            return json.dumps(dict(version=1, outcome='completed', evidence='Check passed in fixture')), None
 
         shift = self.shift(run)
         preview = shift.preview()
@@ -88,7 +192,7 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Check passed in fixture', str(self.board.messages))
         for event in self.calls:
             path = self.root / (event['session'] + '.txt')
-            self.assertEqual(path.read_text(), 'Check passed in fixture')
+            self.assertEqual(json.loads(path.read_text())['evidence'], 'Check passed in fixture')
             self.assertEqual(path.stat().st_mode & 0o077, 0)
         restarted = self.shift(run)
         await restarted.run()
@@ -102,7 +206,7 @@ class ShiftTest(unittest.IsolatedAsyncioTestCase):
     async def test_blocker_and_human_cancel_win_over_worker_result(self):
         async def run(event, *args):
             if 'Check A' in event['text']:
-                return f'BLOCKED {self.b} Need a decision on color.', None
+                return json.dumps(dict(version=1, outcome='blocked', peer=self.b, reason='Need a decision on color.')), None
             self.board.cards[self.b]['state'] = 'Canceled'
             return 'Late answer', None
 

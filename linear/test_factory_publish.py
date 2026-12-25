@@ -65,6 +65,8 @@ class FixturePublisher(Publisher):
                 if self.mismatch == 'tree':
                     del files['keep']
                 self.tree = list(files.values())
+                for directory in sorted({p.rsplit('/', 1)[0] for p in files if '/' in p}):
+                    self.tree.append(dict(path=directory, mode='040000', type='tree', sha='6' * 40))
                 return {'sha': TREE}
             case ('pilot-fork/source', value) if value == f'/git/trees/{TREE}?recursive=1':
                 return {'sha': TREE, 'truncated': False, 'tree': self.tree}

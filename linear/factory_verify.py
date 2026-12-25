@@ -33,6 +33,7 @@ def encode(value):
 
 
 def policy(settings):
+    require(isinstance(settings, dict) and {'image', 'commands', 'timeout'} <= settings.keys())
     image, commands, timeout = (settings[k] for k in ('image', 'commands', 'timeout'))
     require(re.fullmatch(r'(?:[\w][\w./:@-]*@)?sha256:[0-9a-f]{64}', image, re.ASCII))
     require(type(timeout) in (int, float) and 0 < timeout <= 600)
@@ -91,6 +92,12 @@ def materialize(mirror, revision, checkout, changes):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             path.chmod(int(mode, 8) & 0o777)
+    checkout.chmod(0o755)
+    for path in checkout.rglob('*'):
+        if path.is_dir():
+            path.chmod(0o755)
+        else:
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
 
 
 def active(cancelled):
@@ -118,13 +125,13 @@ def check(checkout, settings, argv, cancelled):
                 active(cancelled)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise WorkerError('Patch verification did not pass.')
+                    raise WorkerError('Patch verification did not pass: timeout.')
                 try:
                     status = proc.wait(timeout=min(0.1, remaining))
                 except subprocess.TimeoutExpired:
                     continue
                 if status != 0:
-                    raise WorkerError('Patch verification did not pass.')
+                    raise WorkerError(f'Patch verification did not pass: exit {status}.')
                 finished = True
                 return {'argv': argv, 'exit': status, 'timed_out': False}
         finally:
@@ -192,7 +199,13 @@ def verify(root, run, project, issue, repo_name, repo, revision, changes, review
             require(',' not in str(checkout))
             checkout.mkdir(mode=0o755)
             materialize(repo['mirror'], revision, checkout, changes)
-            checks = [check(checkout, settings, argv, cancelled) for argv in settings['commands']]
+            checks = []
+            for index, argv in enumerate(settings['commands']):
+                try:
+                    checks.append(check(checkout, settings, argv, cancelled))
+                except WorkerError as error:
+                    skipped = settings['commands'][index + 1:]
+                    raise WorkerError(f'{error} Passed: {checks}. Failed: {argv}. Skipped: {skipped}.') from None
         payload = encode({'version': 1, 'identity': identity, 'revision': revision, 'settings': settings,
                           'review': review.evidence, 'checks': checks, 'entries': [
                               (name, mode, None if data is None else base64.b64encode(data).decode())

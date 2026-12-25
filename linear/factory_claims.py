@@ -71,14 +71,16 @@ class Claims:
                 SELECT issue, worker, run, expires FROM factory_claim WHERE project=?
             """, (self.project,))]
 
-    def spend(self, limit):
+    def spend(self, limit, turns=1):
+        if type(turns) is not int or turns < 1:
+            raise ValueError('Expected positive turn count.')
         with self.store.db() as db:
             return db.execute("""
                 INSERT INTO factory_budget (project, spent)
-                SELECT :project, 1 WHERE :limit >= 1
-                ON CONFLICT (project) DO UPDATE SET spent=factory_budget.spent+1
-                WHERE factory_budget.spent+1 <= :limit
-            """, {"project": self.project, "limit": limit}).rowcount == 1
+                SELECT :project, :turns WHERE :limit >= :turns
+                ON CONFLICT (project) DO UPDATE SET spent=factory_budget.spent+:turns
+                WHERE factory_budget.spent+:turns <= :limit
+            """, {"project": self.project, "limit": limit, "turns": turns}).rowcount == 1
 
     def spent(self):
         with self.store.db() as db:

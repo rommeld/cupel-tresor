@@ -1,0 +1,19 @@
+[Unit]
+Description=Cupel Tresor bridge
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=cupel
+WorkingDirectory=/opt/cupel-tresor
+ExecStart=/usr/bin/python3 linear/linear_agent.py /srv/cupel/bridge.json serve
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/cupel/state
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

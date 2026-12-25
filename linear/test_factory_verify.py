@@ -1,16 +1,23 @@
 """Offline verification tests using real Git snapshots and a fake Docker client."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from demo import DemoBoard
+from factory import Shift
+from factory_claims import Claims
 from factory_verify import load, verify
+from linear_agent import Store
 from linear_agent_worker import ReviewResult, WorkerError
+import test_factory_publish as publication
 
 
 FAKE = '''
@@ -35,6 +42,8 @@ assert args.count('--mount') == 1
 mount = args[args.index('--mount') + 1]
 assert mount.endswith(',dst=/repo,readonly')
 checkout = Path(mount.removeprefix('type=bind,src=').split(',')[0])
+assert checkout.stat().st_mode & 0o005 == 0o005
+assert (checkout / 'new').stat().st_mode & 0o005 == 0o005
 assert (checkout / 'tool').read_bytes() == b'updated\\xff'
 assert (checkout / 'tool').stat().st_mode & 0o777 == 0o755
 assert not (checkout / 'obsolete').exists()
@@ -49,6 +58,8 @@ with log.open('a') as f:
     f.write(command + '\\n')
 if command == 'wait':
     time.sleep(60)
+elif command == 'retry' and log.read_text().count('retry') == 1:
+    sys.exit(17)
 elif command == 'fail':
     sys.exit(17)
 else:
@@ -87,6 +98,42 @@ class VerifyTest(unittest.TestCase):
         return verify(self.root, *self.identity, self.repo, self.revision, self.changes,
                       self.review, self.settings, cancelled)
 
+    def test_shift_repairs_once_then_promotes_exact_verified_change(self):
+        board = DemoBoard()
+        board.project = 'project'
+        goal, issue = board.add('Goal'), board.add('Check')
+        claims = Claims(Store(self.root / 'db'), board.project)
+        upstream = publication.UPSTREAM
+        self.repo.update(github=upstream, fork=publication.FORK, branch='main')
+        attempts = []
+
+        async def propose(event, *args, **kwargs):
+            attempts.append(event['key'])
+            return self.changes, self.review
+
+        self.enterContext(patch.object(publication, 'BASE', self.revision))
+        publisher = publication.FixturePublisher()
+        publisher.original = [dict(path=p, mode='100644', type='blob', sha='5' * 40)
+                              for p in ('keep', 'obsolete', 'tool')]
+        runner = SimpleNamespace(propose=propose, repos={upstream: self.repo}, publisher=publisher,
+                                 revision=lambda _: self.revision)
+        self.settings['commands'] = [['retry', 'synthetic argument; not a shell command']]
+        shift = Shift(board, claims, runner, self.root, dict(goal=goal, repository=upstream, mode='patch',
+                      tasks={issue: ['tool', 'new', 'obsolete']}, repairs=1, turn_limit=4, verify=self.settings))
+        asyncio.run(shift.run())
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertEqual(claims.spent(), 4)
+        self.assertEqual(board.cards[issue]['state'], 'In Review')
+        self.assertNotIn('SYNTHETIC_REVIEW_MARKER', str(board.messages))
+        with self.assertRaises(WorkerError):
+            shift.promote(attempts[-1], runner, lambda: False, lambda _: False)
+        self.assertFalse(publisher.writes)
+        for _ in range(2):
+            self.assertEqual(shift.promote(attempts[-1], runner, lambda: False, lambda i: i == issue), publication.URL)
+        self.assertEqual(publisher.events.count('/pulls'), 1)
+        self.assertEqual(set(publisher.blobs.values()), {b'updated\xff', b'\0binary'})
+        self.assertEqual(len(attempts), 2)
+
     def test_roundtrip_is_bound_to_run_context_policy_and_exact_changes(self):
         artifact = self.verify()
         self.assertRegex(artifact, r'^[0-9a-f]{64}$')
@@ -111,6 +158,13 @@ class VerifyTest(unittest.TestCase):
         manifest.chmod(0o400)
         with self.assertRaises(WorkerError):
             load(self.root, *self.identity, self.settings)
+
+    def test_verifier_can_read_snapshot_with_private_service_umask(self):
+        code = ('import os,unittest; os.umask(0o077); '
+                'from test_factory_verify import VerifyTest; '
+                'result=unittest.TextTestRunner().run(VerifyTest("test_roundtrip_is_bound_to_run_context_policy_and_exact_changes")); '
+                'raise SystemExit(not result.wasSuccessful())')
+        subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent, check=True, capture_output=True)
 
     def test_failed_or_interrupted_check_never_yields_artifact(self):
         for command, timeout, cancel in (('fail', 3, False), ('wait', 0.3, False), ('wait', 3, True)):
