@@ -186,18 +186,22 @@ class Shift:
     def stopped(self):
         return self.pause.exists() or not self.claims.valid('lead', self.lead)
 
-    def queue(self, cards):
+    def queue(self, cards, *, reserved=None):
         """Return the same dispatch decisions for both operator preview and execution."""
         self.discover(cards)
         pending_results = self.finals.pending()
         conflicts = self.finals.conflicts()
-        active = {r['issue']: r for r in self.claims.active() if r['issue'] != 'lead'}
-        occupied = set(active)
+        active = {r['issue']: r for r in self.claims.active() if r['issue'] not in ('lead', reserved)}
+        now = time.time()
+        stale = {i for i, row in active.items() if row['expires'] <= now}
+        occupied = set(active) | pending_results | conflicts
         occupied.update(i for i in self.scopes if cards.get(i, {}).get('state') in ('In Progress', 'In Review'))
-        slots = self.workers - len(active.keys() - pending_results - conflicts)
-        turns = self.limit - self.claims.spent()
+        occupied.discard(reserved)
+        slots = self.workers - len(active.keys() - pending_results - conflicts - stale)
+        spent = self.claims.spent()
+        turns = self.limit - spent
         self.reasons = set()
-        if pending_results or conflicts:
+        if pending_results or conflicts or stale:
             self.reasons.add('recovery')
         order = {mid: n for n, mid in enumerate(self.board.milestones)}
         ready, lines = [], {'Now': [], 'Next': [], 'Blocked': [], 'Needs review': []}
@@ -206,27 +210,28 @@ class Shift:
             card = cards.get(issue, {})
             return order.get(card.get('milestone'), len(order)), card.get('priority') or 5, issue
 
-        for issue in sorted(self.scopes, key=rank):
-            card = cards.get(issue)
-            if not card:
-                lines['Blocked'].append(f'{issue} missing')
-                self.reasons.add('recovery')
+        for issue in sorted(self.scopes.keys() | active.keys() | pending_results | conflicts, key=rank):
+            if reserved is not None and issue != reserved:
                 continue
-            label = card['identifier']
-            state = card['state']
-            pending = [cards.get(i, {}).get('identifier', i) for i in card['blockers']
-                       if cards.get(i, {}).get('state') != 'Done']
+            card = cards.get(issue)
+            label = card['identifier'] if card else issue
             if issue in pending_results or issue in conflicts:
                 run = active.get(issue, {}).get('run', '')
-                lines['Blocked'].append(f"{label}: {'conflict' if issue in conflicts else 'delivery pending'} {run}")
+                step = 'conflict; inspect before reconcile' if issue in conflicts else 'delivery pending; flush'
+                lines['Blocked'].append(f'{label}: {step} {run}')
                 continue
             if issue in active:
                 row = active[issue]
-                flag = 'stale, inspect' if row['expires'] <= time.time() else 'working'
-                if flag != 'working':
-                    self.reasons.add('recovery')
+                flag = 'stale; inspect artifacts, then reconcile' if issue in stale else 'working'
                 lines['Now'].append(f"{label} {row['worker']} {row['run']} ({flag})")
                 continue
+            if not card or issue not in self.scopes:
+                lines['Blocked'].append(f'{label}: missing or no longer approved')
+                self.reasons.add('recovery')
+                continue
+            state = card['state']
+            pending = [cards.get(i, {}).get('identifier', i) for i in card['blockers']
+                       if cards.get(i, {}).get('state') != 'Done' or i in active or i in pending_results or i in conflicts]
             if state == 'In Review':
                 self.reasons.add('review')
                 lines['Needs review'].append(label)
@@ -237,9 +242,13 @@ class Shift:
                 reason = 'waiting on ' + ', '.join(pending)
                 if any(i not in cards or cards[i]['state'] in ('Canceled', 'Duplicate') for i in card['blockers']):
                     self.reasons.add('blocked')
+            elif state == 'In Progress':
+                reason = 'In Progress without a claim; inspect before moving to Backlog'
+                self.reasons.add('recovery')
             elif not self.eligible_state(card) or card['delegate']:
                 reason = 'already delegated' if card['delegate'] else state
                 if not card['delegate'] and state == 'Backlog' and self.latest(issue):
+                    reason = 'Backlog; inspect the last run before requeuing'
                     self.reasons.add('blocked')
             elif not open_goal(cards.get(self.goal)) or self.pause.exists():
                 reason = 'goal closed or paused'
@@ -260,10 +269,21 @@ class Shift:
                 continue
             lines['Blocked'].append(f'{label}: {reason}')
         summary = '\n\n'.join(f"**{name}**: {', '.join(entries) or 'none'}" for name, entries in lines.items())
+        summary += f'\n\n**Limits**: {spent} of {self.limit} turns spent; {self.workers} workers maximum.'
         return ready, summary
 
-    def preview(self):
+    def read_board(self):
+        def verify_project():
+            if getattr(self.board, 'project', self.claims.project) != self.claims.project:
+                raise WorkerError('Factory board project changed.')
+
+        verify_project()
         cards = self.board.read()
+        verify_project()
+        return cards
+
+    def preview(self):
+        cards = self.read_board()
         if self.goal not in cards:
             raise WorkerError('Goal not visible in the configured project.')
         return self.queue(cards)[1]
@@ -311,18 +331,28 @@ class Shift:
 
     def reconcile(self, run):
         with self.leadership():
-            self.discover(self.board.read())
-            row = next((r for r in self.claims.active() if r['run'] == run), None)
-            if not row or row['issue'] not in self.scopes or row['expires'] > time.time():
+            cards = self.read_board()
+            self.discover(cards)
+            row = next((r for r in self.claims.active() if r['run'] == run and r['issue'] != 'lead'), None)
+            if not row or row['expires'] > time.time():
                 raise WorkerError('No matching expired worker claim.')
             issue = row['issue']
             if issue in self.finals.pending():
                 raise WorkerError('Flush the recorded result before reconciling.')
-            card = self.board.read()[issue]
-            if card['state'] == 'In Progress' and issue not in self.finals.conflicts():
-                self.reporter.post(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
-                                   run + ':recovery')
-                self.board.transition(issue, 'In Progress', 'Backlog')
+            card = cards.get(issue)
+            if card and issue not in self.scopes and card['state'] in ('Todo', 'In Progress'):
+                raise WorkerError('Move the unapproved issue to Backlog before reconciling.')
+            if card and issue in self.scopes:
+                state = card['state']
+                if state in ('Todo', 'In Progress'):
+                    if issue in self.finals.conflicts():
+                        raise WorkerError('Move the conflicted issue to Backlog before reconciling.')
+                    self.board.transition(issue, state, 'Backlog')
+                self.notify(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
+                            run + ':recovery')
+            self.claims.store.save('INSERT OR IGNORE INTO factory_result VALUES (?,?,?,?,?,?,?,?,?)',
+                                   self.claims.project, self.goal, self.repo, issue, run, '',
+                                   fingerprint(card) if card else '', 'failed', None)
             if not self.claims.reconcile(issue, run):
                 raise WorkerError('Claim changed during reconciliation.')
             self.claims.store.save("DELETE FROM factory_final WHERE project=? AND run=? AND status='conflict'",
@@ -468,71 +498,172 @@ class Shift:
                 return 'Factory paused.'
             if self.mode == 'patch':
                 policy(self.checks)
-            if self.child_paths:
-                self.discover(await asyncio.to_thread(self.board.read))
-            await asyncio.to_thread(self.finals.flush)
-            await asyncio.to_thread(self.reporter.flush)
+            cards = await asyncio.to_thread(self.read_board)
+            if self.goal not in cards:
+                raise WorkerError('Goal not visible.')
+            if not open_goal(cards[self.goal]):
+                return 'Goal closed.'
+            self.discover(cards)
+            await self.board_write(self.finals.flush)
+            await asyncio.to_thread(self.flush_reports)
             jobs = {}
-            async with asyncio.TaskGroup() as group:
-                while True:
-                    cards = await asyncio.to_thread(self.board.read)
-                    ready, summary = self.queue(cards)
-                    if not open_goal(cards.get(self.goal)):
-                        if self.goal not in cards:
-                            raise WorkerError('Goal not visible.')
-                        self.reasons.clear()
-                        self.closing = True
-                        for job in jobs:
-                            job.cancel()
-                        await asyncio.gather(*jobs, return_exceptions=True)
-                        for item in jobs.values():
-                            await asyncio.to_thread(self.finish, *item, {}, None)
-                        return 'Goal closed.'
-                    if not self.claims.renew('lead', self.lead, self.timeout + 180):
-                        raise WorkerError('Lost project leadership.')
-                    await asyncio.to_thread(self.summarize, cards, summary)
-                    if ready and not self.stopped():
-                        await self.dispatch(group, jobs, cards, ready)
-                    if not jobs:
-                        return summary
-                    done, _ = await asyncio.wait(jobs, timeout=self.interval, return_when=asyncio.FIRST_COMPLETED)
-                    for job in done:
-                        await asyncio.to_thread(self.finish, *jobs.pop(job), *job.result())
+            offline = False
+            try:
+                async with asyncio.TaskGroup() as group:
+                    while True:
+                        if not self.claims.renew('lead', self.lead, self.timeout + 180):
+                            raise WorkerError('Lost project leadership.')
+                        try:
+                            cards = await asyncio.to_thread(self.read_board)
+                            if not open_goal(cards.get(self.goal)):
+                                self.reasons.clear()
+                                self.closing = True
+                                for job in jobs:
+                                    job.cancel()
+                                if self.goal not in cards and not jobs:
+                                    raise WorkerError('Goal not visible.')
+                                return 'Goal closed or no longer visible.'
+                            self.discover(cards)
+                            for job, (card, run, revision) in list(jobs.items()):
+                                if not job.done():
+                                    continue
+                                await self.settle(job, card, run, revision)
+                                del jobs[job]
+                                cards = await asyncio.to_thread(self.read_board)
+                                if not open_goal(cards.get(self.goal)):
+                                    break
+                            if not open_goal(cards.get(self.goal)):
+                                continue
+                            ready, summary = self.queue(cards)
+                            await asyncio.to_thread(self.summarize, cards, summary)
+                            if ready and not self.stopped():
+                                await self.dispatch(group, jobs, cards, ready)
+                            offline = False
+                        except (WorkerError, OSError):
+                            if not jobs or (offline and all(job.done() for job in jobs)):
+                                raise
+                            offline = True
+                        if not jobs:
+                            return summary
+                        if offline:
+                            running = {job for job in jobs if not job.done()}
+                            if running:
+                                await asyncio.wait(running, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                            else:
+                                await asyncio.sleep(0.1)
+                        else:
+                            await asyncio.wait(jobs, timeout=self.interval, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for card, run, _ in jobs.values():
+                    self.interrupt(card['id'], run)
+
+    async def settle(self, job, card, run, revision):
+        issue = card['id']
+        if not job.cancelled() and self.claims.valid(issue, run):
+            try:
+                await self.board_write(self.finish, card, run, revision, *job.result())
+            except (WorkerError, OSError):
+                pass
+            else:
+                if issue not in self.finals.conflicts():
+                    return
+        self.interrupt(issue, run)
+
+    def interrupt(self, issue, run):
+        # Preserve ownership for inspection, but make an abandoned lease reconcilable now.
+        self.claims.store.save('UPDATE factory_claim SET expires=0 WHERE project=? AND issue=? AND run=?',
+                               self.claims.project, issue, run)
+
+    async def board_write(self, write, *args):
+        task = asyncio.create_task(asyncio.to_thread(write, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Do not release leadership while a board mutation is still in flight.
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    def launchable(self, cards, goal, card, run, scope, state):
+        issue = card['id']
+        current = cards.get(issue)
+        latest_goal = cards.get(self.goal)
+        if (self.stopped() or not self.claims.valid(issue, run) or not open_goal(latest_goal)
+                or latest_goal['state'] != goal['state'] or fingerprint(latest_goal) != fingerprint(goal)
+                or not current or current['state'] != state or fingerprint(current) != fingerprint(card)):
+            return False
+        candidate = cards | {issue: current | {'state': card['state']}}
+        ready, _ = self.queue(candidate, reserved=issue)
+        return issue in ready and tuple(self.scopes[issue]) == scope
+
+    def undo_reservation(self, card, run, accepted):
+        issue = card['id']
+        try:
+            current = self.read_board().get(issue)
+            if not self.claims.valid('lead', self.lead) or not self.claims.valid(issue, run):
+                return
+            if current and fingerprint(current) == fingerprint(card):
+                if current['state'] == 'In Progress' and accepted:
+                    self.board.transition(issue, 'In Progress', card['state'])
+                elif current['state'] != card['state']:
+                    return
+                self.claims.release(issue, run)
+        except (WorkerError, OSError):
+            pass
+        finally:
+            self.interrupt(issue, run)
 
     async def dispatch(self, group, jobs, cards, ready):
         revision = await asyncio.to_thread(self.runner.revision, self.runner.repos[self.repo])
-        used = {row['worker'] for row in self.claims.active()}
+        scopes = {issue: tuple(self.scopes[issue]) for issue in ready}
         for issue in ready:
-            if self.stopped():
+            if self.stopped() or len(jobs) >= self.workers:
                 break
+            used = {row['worker'] for row in self.claims.active()}
             worker = next(f'worker-{n}' for n in range(1, len(used) + 2) if f'worker-{n}' not in used)
             run = self.claims.acquire(issue, worker, self.timeout + 180)
             if not run:
                 continue
-            current = await asyncio.to_thread(self.board.read)
             card = cards[issue]
-            if (current.get(issue) != card or not open_goal(current.get(self.goal)) or self.stopped()
-                    or any(current.get(i, {}).get('state') != 'Done' for i in card['blockers'])
-                    or not self.claims.spend(self.limit, self.turns)):
-                self.claims.release(issue, run)
-                continue
-            await asyncio.to_thread(self.board.transition, issue, card['state'], 'In Progress')
-            body = f'[{worker} · {run} · {stamp()}] CLAIM ({self.mode})'
-            await asyncio.to_thread(self.reporter.post, issue, body, run + ':claim')
-            used.add(worker)
-            current = await asyncio.to_thread(self.board.read)
-            job = group.create_task(self.work(card, current, run, revision, worker))
-            jobs[job] = card, run, revision
-        if jobs and not self.stopped():
-            current = await asyncio.to_thread(self.board.read)
-            await asyncio.to_thread(self.summarize, current, self.queue(current)[1])
+            accepting = accepted = launched = False
+            try:
+                goal = cards[self.goal]
+                current = await asyncio.to_thread(self.read_board)
+                if not self.launchable(current, goal, card, run, scopes[issue], card['state']):
+                    continue
+                accepting = True
+                await self.board_write(self.board.transition, issue, card['state'], 'In Progress')
+                accepted = True
+                body = f'[{worker} · {run} · {stamp()}] CLAIM ({self.mode})'
+                await self.board_write(self.notify, issue, body, run + ':claim')
+                current = await asyncio.to_thread(self.read_board)
+                if (not self.launchable(current, goal, card, run, scopes[issue], 'In Progress')
+                        or not self.claims.spend(self.limit, self.turns)):
+                    continue
+                job = group.create_task(self.work(current[issue], current, run, revision, worker))
+                jobs[job] = current[issue], run, revision
+                launched = True
+            finally:
+                if not launched:
+                    if accepting:
+                        await self.board_write(self.undo_reservation, card, run, accepted)
+                    else:
+                        self.claims.release(issue, run)
 
     async def watch(self, stop, sleep=None):
         delay = self.interval
         while not stop.is_set():
             try:
                 if not self.pause.exists():
-                    await self.run()
+                    shift, stopped = asyncio.create_task(self.run()), asyncio.create_task(stop.wait())
+                    try:
+                        await asyncio.wait({shift, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                        if stop.is_set():
+                            return
+                        await shift
+                    finally:
+                        shift.cancel()
+                        stopped.cancel()
+                        await asyncio.gather(shift, stopped, return_exceptions=True)
                     await asyncio.to_thread(self.alerts.update, self.reasons)
                 delay = self.interval
             except Exception:
@@ -546,11 +677,23 @@ class Shift:
                 except TimeoutError:
                     pass
 
+    def flush_reports(self):
+        try:
+            self.reporter.flush()
+        except (WorkerError, OSError):
+            pass
+
+    def notify(self, issue, body, key):
+        try:
+            getattr(self.reporter, 'notify', self.reporter.post)(issue, body, key)
+        except (WorkerError, OSError):
+            pass
+
     def summarize(self, cards, summary):
         previous = next((msg for msg in reversed(cards[self.goal]['comments']) if msg.startswith('Grandmaster\n')), '')
         body = 'Grandmaster\n\n' + summary
         if previous != body and not self.stopped():
-            self.reporter.post(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
+            self.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
 
 
 def configured_shift(root, linear):

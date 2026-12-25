@@ -145,3 +145,66 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.states(self.a, self.b, d), ['Backlog', 'Backlog', 'Todo'])
         self.assertCountEqual(self.calls, [self.a, self.b])
         self.assertEqual(shift.claims.active(), [])
+
+    async def test_reservation_rechecks_overlap_with_new_review(self):
+        review = self.add('Review', 'src/nested', priority=4)
+        self.board.cards[review]['state'] = 'Backlog'
+        shift = self.shift()
+        read = self.board.read
+
+        def board_read():
+            if any(row['issue'] == self.a for row in shift.claims.active()):
+                self.board.cards[review]['state'] = 'In Review'
+            return read()
+
+        self.board.read = board_read
+        for gate in self.release.values():
+            gate.set()
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [self.b])
+        self.assertEqual(self.states(self.a, self.b, review), ['Todo', 'In Review', 'In Review'])
+        self.assertEqual(shift.claims.spent(), 1)
+        self.assertEqual(shift.claims.active(), [])
+
+    async def test_budget_change_during_acceptance_rolls_back_without_launch(self):
+        shift = self.shift()
+        transition = self.board.transition
+
+        def board_transition(issue, expected, state):
+            transition(issue, expected, state)
+            if issue == self.a and state == 'In Progress':
+                self.assertTrue(shift.claims.spend(shift.limit, shift.limit))
+
+        self.board.transition = board_transition
+        for gate in self.release.values():
+            gate.set()
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.states(self.a, self.b), ['Todo', 'Todo'])
+        self.assertEqual(shift.claims.active(), [])
+        self.assertIn(f'{shift.limit} of {shift.limit} turns spent', shift.preview())
+
+    async def test_board_read_failure_does_not_cancel_running_worker(self):
+        d = self.add('D', 'checks')
+        shift = self.shift()
+        read = self.board.read
+        fault, loop = asyncio.Event(), asyncio.get_running_loop()
+
+        def board_read():
+            if (self.board.cards[self.b]['state'] == 'In Review' and not fault.is_set()
+                    and all(row['issue'] != self.b for row in shift.claims.active())):
+                loop.call_soon_threadsafe(fault.set)
+                raise WorkerError('Fixture board outage')
+            return read()
+
+        async with self.running_shift(shift) as task:
+            self.board.read = board_read
+            self.release[self.b].set()
+            await asyncio.wait_for(fault.wait(), 5)
+            self.assertEqual(self.running, 1)
+            self.release[self.a].set()
+            self.release[d].set()
+            await asyncio.wait_for(task, 5)
+        self.assertCountEqual(self.calls, [self.a, self.b, d])
+        self.assertEqual(self.cancelled, {self.a: False, self.b: False, d: False})
+        self.assertEqual(self.states(self.a, self.b, d), ['In Review'] * 3)
