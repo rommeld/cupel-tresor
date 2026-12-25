@@ -1,17 +1,19 @@
 """Read normalized crew status from local Rex metadata."""
 
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from os import environ
 import re
 import subprocess
 import time
+from time import time as wall_time
 
 
 CREW = ('Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo')
 BLOCK_ID = re.compile(r'block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 STATES = dict(working='working', blocked='waiting', waiting='waiting', idle='idle', done='idle', offline='offline')
+ACTIVE_MAX_AGE = timedelta(hours=2)  # Cupel emits changes, not heartbeats.
 
 
 def _query(deadline, *args):
@@ -27,23 +29,34 @@ def _state(data):
     records = data.get('records') if isinstance(data, dict) else None
     if not isinstance(records, list):
         return 'unknown'
-    newest, state = None, 'unknown'
+    now = datetime.fromtimestamp(wall_time(), timezone.utc)
+    newest = {}
     for row in records:
-        if not isinstance(row, dict) or row.get('app') != 'cupel' or row.get('effective_app', 'cupel') != 'cupel':
+        if not isinstance(row, dict) or row.get('app') != 'cupel':
             continue
+        identity = row.get('id')
+        if not isinstance(identity, str) or not identity:
+            return 'unknown'
         try:
             stamp = datetime.fromisoformat(row['updated_at'])
         except (KeyError, TypeError, ValueError):
             return 'unknown'
         if stamp.tzinfo is None:
             return 'unknown'
-        if newest is None or stamp > newest:
-            newest = stamp
+        previous = newest.get(identity)
+        if previous is None or stamp > previous[0]:
             value = row.get('state')
             state = STATES.get(value, 'unknown') if isinstance(value, str) else 'unknown'
-        elif stamp == newest:
-            state = 'unknown'
-    return state
+            owner = row.get('owner')
+            pid = owner.get('pid') if isinstance(owner, dict) else None
+            if (row.get('effective_app') != 'cupel' or stamp > now
+                    or (state in ('working', 'waiting') and (now - stamp > ACTIVE_MAX_AGE or type(pid) is not int or pid <= 0))):
+                state = 'unknown'
+            newest[identity] = stamp, state
+        elif stamp == previous[0]:
+            newest[identity] = stamp, 'unknown'
+    states = {state for _, state in newest.values()}
+    return next((state for state in ('working', 'waiting', 'unknown', 'idle', 'offline') if state in states), 'unknown')
 
 
 def read_crew():

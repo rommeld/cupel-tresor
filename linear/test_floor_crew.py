@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import subprocess
 from types import SimpleNamespace
@@ -11,13 +12,16 @@ def block(number, label):
     return dict(block_id=f'block:00000000-0000-0000-0000-{number:012d}', label=label, owner='fixture metadata')
 
 
-def record(state, stamp='2025-01-01T10:00:00Z', app='cupel'):
-    return dict(app=app, effective_app=app, state=state, updated_at=stamp, msg='fixture metadata')
+def record(state, stamp='2025-01-01T10:00:00Z', app='cupel', *, key='fixture-turn', pid=123):
+    return dict(id=key, app=app, effective_app=app, state=state, updated_at=stamp,
+                owner={'pid': pid}, msg='fixture metadata')
 
 
 class CrewTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('floor_crew.environ', {}))
+        now = datetime.fromisoformat('2025-01-01T10:02:00Z').timestamp()
+        self.enterContext(patch('floor_crew.wall_time', return_value=now))
         self.calls = []
 
     def read(self, rows, replies):
@@ -50,6 +54,23 @@ class CrewTest(unittest.TestCase):
         self.assertEqual(self.read(rows, replies), (('Ada', 'waiting'), ('Lin', 'working'), ('Ivy', 'idle'),
                                                     ('Max', 'offline'), ('Kit', 'idle'), ('Jo', 'unknown')))
         self.assertEqual(len(self.calls), 7)
+
+    def test_completed_record_does_not_hide_concurrent_long_running_work(self):
+        lin = block(1, 'Lin')
+        records = [record('done', '2025-01-01T10:01:00Z', key='other-turn'),
+                   record('working', '2025-01-01T08:30:00Z')]
+        self.assertEqual(self.read([lin], {lin['block_id']: {'records': records}}), (('Lin', 'working'),))
+
+    def test_stale_or_unconfirmed_active_record_never_reports_work(self):
+        lin = block(1, 'Lin')
+        for case, records in (
+            ('stale', [record('working', '2024-12-31T23:00:00Z'), record('done', key='other-turn')]),
+            ('owner unavailable', [record('working', '2025-01-01T10:01:00Z', pid=None), record('working')]),
+            ('invalid identity', [record('working', key=None)]),
+            ('future update', [record('working', '2025-01-01T10:03:00Z')]),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(self.read([lin], {lin['block_id']: {'records': records}}), (('Lin', 'unknown'),))
 
     def test_ambiguous_names_and_ids_are_not_queried(self):
         rows = [block(1, 'Ada'), block(2, 'Ada-other'), block(3, 'Lin-Kit'), block(4, 'Kit'), block(5, 'Jo'),
