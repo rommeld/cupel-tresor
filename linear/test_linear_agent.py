@@ -17,10 +17,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from unittest.mock import patch
 
 from linear_agent import ACK, Bridge, Linear, LinearGraphError, Reauthorize, Reject, Store, handler, serve
-from linear_agent_worker import ACP, Publisher, Runner, Stopped, WorkerError, changes_between
+from linear_agent_worker import ACP, Runner, Stopped, WorkerError, changes_between
 from linear_preflight import main as preflight
+from test_factory_publish import FORK, HEAD, UPSTREAM, URL, FixturePublisher
+from test_factory_review import MARKER, fixture_checks
 
 
 def uid():
@@ -76,14 +79,18 @@ class ActivitySink:
         self.links = []
         self.config = {"client_id": uid(), "workspace": workspace}
         self.delegation = True
+        self.issue = uid()
 
     def activity(self, session, key, kind, body):
         self.activities.append((session, key, kind, body))
 
-    def delegated(self, session):
+    def delegated_issue(self, session):
         if isinstance(self.delegation, Exception):
             raise self.delegation
-        return self.delegation
+        return self.issue if self.delegation else None
+
+    def delegated(self, session, issue=None):
+        return self.delegated_issue(session) is not None and (issue is None or self.issue == issue)
 
     def link(self, session, url):
         self.links.append((session, url))
@@ -141,33 +148,8 @@ class OAuthTest(unittest.TestCase):
             self.assertEqual(json.loads(store.one("SELECT token FROM installation")["token"])["refresh_token"], "rotated")
 
 
-class PublisherTest(unittest.TestCase):
-    def test_only_a_fork_ref_and_draft_pr_are_written(self):
-        class FakePublisher(Publisher):
-            def api(self, repo, path, token, body=None):
-                if body is not None:
-                    writes.append((repo, path, token, body))
-                match path:
-                    case "" if repo == "bot/code":
-                        return {"fork": True, "private": True, "parent": {"full_name": "team/code"}}
-                    case "":
-                        return {"default_branch": "main", "private": True}
-                    case "/git/ref/heads/main":
-                        return {"object": {"sha": "base"}}
-                    case "/git/commits/base":
-                        return {"tree": {"sha": "tree"}}
-                    case "/pulls":
-                        return {"html_url": "https://github.com/team/code/pull/42"}
-                    case _:
-                        return {"sha": "new"}
-
-        writes = []
-        publisher = FakePublisher("upstream", "fork")
-        repo = {"github": "team/code", "fork": "bot/code", "branch": "main"}
-
-        def deny():
-            raise WorkerError("delegation revoked")
-
+class PatchPolicyTest(unittest.TestCase):
+    def test_protected_metadata_cannot_enter_the_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             before, after = root / "before", root / "after"
@@ -177,20 +159,6 @@ class PublisherTest(unittest.TestCase):
             (after / ".github" / "blocked").write_text("no")
             with self.assertRaises(WorkerError):
                 changes_between(before, after)
-            (after / ".github" / "blocked").unlink()
-            (after / "README.md").write_text("An update.\n")
-            changes = changes_between(before, after)
-            with self.assertRaisesRegex(WorkerError, "delegation revoked"):
-                publisher.publish(repo, "base", changes, lambda: False, deny)
-            self.assertEqual(writes, [])
-            self.assertEqual(publisher.publish(repo, "base", changes, lambda: False, lambda: None),
-                             "https://github.com/team/code/pull/42")
-        self.assertEqual([(repo, path, token) for repo, path, token, _ in writes],
-                         [("bot/code", route, "fork") for route in
-                          ("/git/blobs", "/git/trees", "/git/commits", "/git/refs")] +
-                         [("team/code", "/pulls", "upstream")])
-        self.assertTrue(writes[-1][3]["draft"])
-        self.assertTrue(writes[-2][3]["ref"].startswith("refs/heads/cupel-linear/"))
 
 
 class DeliveryTest(unittest.IsolatedAsyncioTestCase):
@@ -290,7 +258,7 @@ class FactoryTest(unittest.IsolatedAsyncioTestCase):
             def revision(self, repo):
                 return "fixture-revision"
 
-            async def run(self, row, name, revision, acp, remember, cancelled, *, authorize_publish):
+            async def run(self, row, name, revision, acp, remember, cancelled):
                 issue = by_session[row["session"]]
                 calls.append((issues[issue].worker, row["key"], row["actor"], row["text"]))
                 if issue == "A":
@@ -369,7 +337,7 @@ class FactoryTest(unittest.IsolatedAsyncioTestCase):
             def revision(self, repo):
                 return "fixture-revision"
 
-            async def run(self, row, name, revision, acp, remember, cancelled, *, authorize_publish):
+            async def run(self, row, name, revision, acp, remember, cancelled):
                 key = row["key"]
                 resumed[key] = acp
                 started[key].set()
@@ -443,6 +411,14 @@ class Inference(BaseHTTPRequestHandler):
                 self.server.edit_ready.set()
                 self.server.edit_release.wait(10)
             delta, finish = {"content": "Updated the color."}, "stop"
+        elif user[-1].startswith('Independently review'):
+            if not tool:
+                delta = {"tool_calls": [{"index": 0, "id": "review_read", "type": "function",
+                    "function": {"name": "read", "arguments": json.dumps({"path": "proposed/README.md"})}}]}
+                finish = 'tool_calls'
+            else:
+                verdict = 'PASS' if 'color: green' in str(tool) else 'REJECT'
+                delta, finish = {"content": f'VERDICT: {verdict}\nEvidence: changed color. {MARKER}'}, 'stop'
         elif len(user) > 1:
             delta, finish = {"content": "The first answer was blue."}, "stop"
         elif len(tool) < 2:
@@ -465,12 +441,6 @@ class Inference(BaseHTTPRequestHandler):
 @unittest.skipUnless(os.environ.get("CUPEL_LINEAR_TEST_ACP"), "set CUPEL_LINEAR_TEST_ACP to the built binary")
 class PilotTest(unittest.IsolatedAsyncioTestCase):
     async def test_signed_webhooks_resume_real_acp_and_cancel_without_leaking_tools(self):
-        class CapturePublisher:
-            def publish(self, repo, revision, changes, cancelled, authorize):
-                authorize()
-                published.append(changes)
-                return "https://github.com/test/source/pull/42"
-
         class LocalWorker:
             @asynccontextmanager
             async def connect(self, checkout, state, edit):
@@ -487,8 +457,9 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
 
                 async def local_cwd(method, params, **kwargs):
                     if "cwd" in params:
-                        stable = checkout if edit else root / "stable-repo"
-                        if not edit:
+                        ordinary = not edit and not (checkout / 'changes.json').exists()
+                        stable = root / 'stable-repo' if ordinary else checkout
+                        if ordinary:
                             stable.mkdir(exist_ok=True)
                             (stable / "README.md").write_bytes((checkout / "README.md").read_bytes())
                         params = params | {"cwd": str(stable)}
@@ -525,10 +496,14 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
             workspace, app, session, user = (uid() for _ in range(4))
             linear = ActivitySink(workspace)
             store.save("INSERT INTO installation VALUES(1,?,?,?)", workspace, app, "{}")
-            published = []
-            runner = Runner(root, LocalWorker(), {"test/source": {"mirror": repo / ".git", "branch": "main",
-                            "fork": "bot/source"}, "test/other": {"mirror": repo / ".git", "branch": "main"}},
-                            CapturePublisher())
+            fake, settings = fixture_checks(root, [('README.md', '100644', b'color: green\n')])
+            self.enterContext(patch('factory_verify.DOCKER', str(fake)))
+            runner = Runner(root, LocalWorker(), {UPSTREAM: {"mirror": repo / ".git", "branch": "main",
+                            "github": UPSTREAM, "fork": FORK, 'verify': settings},
+                            "test/other": {"mirror": repo / ".git", "branch": "main"}})
+            revision = runner.revision(runner.repos[UPSTREAM])
+            publisher = runner.publisher = FixturePublisher(revision)
+            publisher.original = [dict(path='README.md', mode='100644', type='blob', sha='5' * 40)]
             bridge = Bridge(store, linear, runner, set())
             secret = b"fixture-only"
 
@@ -549,7 +524,7 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(inference.requests, [])
                     selection = uid()
                     for _ in range(2):
-                        self.assertEqual(await asyncio.to_thread(deliver, http, "prompted", body="/repo test/source", activity_id=selection), 200)
+                        self.assertEqual(await asyncio.to_thread(deliver, http, "prompted", body=f"/repo {UPSTREAM}", activity_id=selection), 200)
                     await until(lambda: len(linear.activities) >= 3)
                     self.assertEqual(linear.activities[-1][2:], ("response", "The repository answer is blue."))
                     self.assertIn("What color?", str(inference.requests[0]))
@@ -578,17 +553,26 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(linear.activities[-1][3].startswith("Stopped."))
                     self.assertEqual(len(inference.requests), 5)
                     self.assertEqual(len({entry[1] for entry in linear.activities}), 5)
-                    command = "/implement test/source Update the color"
+                    command = f"/implement {UPSTREAM} Update the color"
                     self.assertEqual(await asyncio.to_thread(deliver, http, "prompted", body=command), 200)
                     await until(lambda: len(linear.activities) >= 6)
                     self.assertEqual(linear.activities[-1][2], "error")
-                    self.assertEqual(published, [])
+                    self.assertEqual(publisher.writes, [])
                     bridge.delegates.add(user)
                     self.assertEqual(await asyncio.to_thread(deliver, http, "prompted", body=command), 200)
                     await until(lambda: len(linear.activities) >= 7)
-                    self.assertEqual(published, [[("README.md", "100644", b"color: green\n")]])
+                    self.assertEqual(list(publisher.blobs.values()), [b'color: green\n'])
+                    self.assertTrue(publisher.pr['draft'])
+                    self.assertEqual((root / 'checks.log').read_text(), 'pass\n')
+                    kind, body = linear.activities[-1][2:]
+                    self.assertEqual(kind, 'response')
+                    for metadata in (revision, HEAD, 'Isolated checks passed: 1'):
+                        self.assertIn(metadata, body)
+                    for private in (MARKER, 'README.md'):
+                        self.assertNotIn(private, body)
                     self.assertEqual((repo / "README.md").read_text(), "color: blue")
-                    self.assertEqual(linear.links, [(session, "https://github.com/test/source/pull/42")])
+                    self.assertEqual(linear.links, [(session, URL)])
+                    writes = list(publisher.writes)
                     for result in (False, WorkerError("fixture unavailable")):
                         inference.revoke_edit = True
                         inference.edit_ready.clear()
@@ -601,8 +585,8 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
                         inference.edit_release.set()
                         await until(lambda: len(linear.activities) > count)
                         self.assertEqual(linear.activities[-1][2], "error")
-                        self.assertIn("No draft PR was published", linear.activities[-1][3])
-                        self.assertEqual(len(published), 1)
+                        self.assertIn("authorization could not be confirmed", linear.activities[-1][3])
+                        self.assertEqual(publisher.writes, writes)
                         self.assertEqual(len(linear.links), 1)
                 finally:
                     inference.release.set()
