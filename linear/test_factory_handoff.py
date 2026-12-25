@@ -72,6 +72,66 @@ class HandoffTest(unittest.IsolatedAsyncioTestCase):
         for private in ('Which fixture mode applies?', 'Replacement result.', 'Use mode two.'):
             self.assertNotIn(private, str(self.board.messages))
 
+    async def test_peer_answer_automatically_resumes_dependent_once_after_restart(self):
+        self.board.transition(self.a, 'Todo', 'Backlog')
+        self.board.transition(self.b, 'Backlog', 'Todo')
+        question = 'Which fixture branch should I use?'
+        self.results[self.b] = dict(outcome='blocked', peer=self.a, reason=question)
+        await self.shift().run()
+        blocked = self.shift().latest(self.b)
+        self.assertEqual(self.board.cards[self.b]['state'], 'Backlog')
+
+        self.board.transition(self.a, 'Backlog', 'Todo')
+        self.results[self.a] = dict(outcome='completed', evidence='Superseded fixture result.')
+        await self.shift().run()
+        self.assertEqual(self.prompts[self.a]['peer_requests'], [
+            dict(issue=self.b, run=blocked['run'], question=question)])
+        self.board.transition(self.a, 'In Review', 'Todo')
+        self.results[self.a] = dict(outcome='completed', evidence='The fixture check selected alpha.',
+                                    decisions=['Use alpha.'])
+        await self.shift().run()
+        revised = self.shift().latest(self.a)
+        too_long = 'oversized fixture history ' * 1200
+        correction = 'Apply alpha only to the fixture.'
+        self.board.comment(self.a, too_long, 'fixture-history')
+        self.board.transition(self.a, 'In Review', 'Done')
+        self.board.comment(self.a, correction, 'fixture-correction')
+
+        handoff = self.root / (revised['run'] + '.txt')
+        hidden = handoff.rename(handoff.with_suffix('.hidden'))
+        for invalid in ('missing', 'stale'):
+            if invalid == 'stale':
+                hidden.rename(handoff)
+                self.board.cards[self.a]['description'] = 'Changed fixture scope.'
+            with self.subTest(evidence=invalid):
+                await self.shift().run()
+                self.assertEqual(self.shift().claims.spent(), 3)
+                self.assertEqual(self.shift().latest(self.b), blocked)
+        self.board.cards[self.a]['description'] = 'Check color'
+
+        await self.shift().run()
+        retry = self.shift().latest(self.b)
+        self.assertNotEqual(retry['run'], blocked['run'])
+        self.assertEqual(self.board.cards[self.b]['state'], 'Backlog')
+        for _ in range(2):
+            await self.shift().run()
+        self.assertEqual(self.shift().latest(self.b), retry)
+        self.assertEqual(self.shift().claims.spent(), 4)
+
+        context = self.prompts[self.b]
+        evidence, = context['prerequisites']
+        self.assertEqual(evidence['run'], revised['run'])
+        self.assertEqual(evidence['result'], dict(version=1, **self.results[self.a]))
+        self.assertIn(correction, evidence['comments'])
+        self.assertTrue(context['history_omitted'])
+        self.assertNotIn('oversized fixture history', json.dumps(context))
+        self.assertNotIn('Superseded fixture result.', json.dumps(context))
+        notices = [body for key, body in self.board.messages.items() if key.startswith('final:')]
+        self.assertCountEqual([body.split(':', 1)[0] for body in notices],
+                              ['HELP', 'HELP', 'BLOCKED', 'BLOCKED', 'HANDOFF', 'HANDOFF'])
+        for text in (question, 'Superseded fixture result.', 'The fixture check selected alpha.', 'Use alpha.'):
+            self.assertNotIn(text, str(self.board.messages))
+
     async def test_old_peer_completion_cannot_trigger_another_resume(self):
         self.board.transition(self.b, 'Backlog', 'Todo')
         self.answer('Old result.', 'Use mode one.')
