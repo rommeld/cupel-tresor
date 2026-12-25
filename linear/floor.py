@@ -3,6 +3,7 @@
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from functools import cached_property
+from inspect import signature
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import re
 import sqlite3
 import stat
 import sys
+from threading import Thread
 import time
 
 from local_board import STATES
@@ -20,6 +22,52 @@ FILTERS = ('All', 'Todo', 'Active', 'Waiting', 'Review', 'Done')
 STATE_FILTERS = dict(Todo='Todo', Active='In Progress', Waiting='Backlog', Review='In Review', Done='Done')
 WORKER = re.compile(r'worker-([1-9]|10)')
 RUN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+DEMO_CREW = tuple(zip(('Ada', 'Lin', 'Ivy', 'Max', 'Kit', 'Jo'),
+                      ('working', 'working', 'waiting', 'idle', 'offline', 'unknown')))
+CREW_STATES = {state for _, state in DEMO_CREW}
+
+
+def sample_crew():
+    try:
+        from floor_crew import read_crew
+
+        reports = read_crew()
+        safe = {name.casefold(): state for name, state in reports
+                if isinstance(name, str) and isinstance(state, str) and state in CREW_STATES}
+    except Exception:
+        return ()
+    return tuple((name, safe[name.casefold()]) for name, _ in DEMO_CREW if name.casefold() in safe)
+
+
+class CrewPoll:
+    def __init__(self):
+        self.thread = None
+        self.next = 0
+        self.pending = self.rows = ()
+        self.discard = False
+        self.status = 'Reading Rex crew.'
+
+    def collect(self):
+        self.pending = sample_crew()
+
+    def poll(self, now, demo):
+        if demo:
+            self.discard = True
+            self.rows = ()
+            self.next = 0
+            self.status = 'Reading Rex crew.'
+            return DEMO_CREW
+        if self.thread is not None and not self.thread.is_alive():
+            if not self.discard:
+                self.rows = self.pending
+                self.status = '' if self.rows else 'Rex crew unavailable.'
+            self.thread = None
+        if self.thread is None and now >= self.next:
+            self.next = now + 2
+            self.discard = False
+            self.thread = Thread(target=self.collect, daemon=True)
+            self.thread.start()
+        return self.rows
 
 
 @dataclass
@@ -279,22 +327,48 @@ def plain(controller):
         print(' '.join(filter(None, (row['id'], row['state'], row['worker']))))
 
 
-def terminal(screen, controller, curses, render):
+def theme(screen, curses):
+    styles = dict.fromkeys(('normal', 'dim', 'accent', 'good', 'warn', 'bad', 'pink', 'violet', 'ice',
+                           'gold', 'panel', 'muted'), 0)
+    styles.update(dict.fromkeys(('heading', 'brand'), curses.A_BOLD))
+    styles.update(dict.fromkeys(('highlight', 'selected', 'key'), curses.A_REVERSE))
+    if 'NO_COLOR' in os.environ or not curses.has_colors():
+        return styles
+    colors = dict(normal=252, muted=146, dim=146, brand=51, accent=51, heading=159,
+                  good=121, warn=221, bad=210, pink=211, violet=183, ice=159, gold=221, panel=252)
+    if curses.COLORS >= 256:
+        palette = {key: (color, 18 if key == 'panel' else 17) for key, color in colors.items()}
+        palette.update(highlight=(17, 51), selected=(17, 51), key=(231, 60))
+    else:
+        palette = {key: (color, curses.COLOR_BLACK) for key, color in dict(
+            accent=curses.COLOR_CYAN, good=curses.COLOR_GREEN, warn=curses.COLOR_YELLOW, bad=curses.COLOR_RED,
+            pink=curses.COLOR_MAGENTA, violet=curses.COLOR_MAGENTA, ice=curses.COLOR_CYAN,
+            gold=curses.COLOR_YELLOW, brand=curses.COLOR_CYAN).items()}
+    pairs = {}
+    for key, pair in palette.items():
+        with suppress(curses.error):
+            if pair not in pairs:
+                index = len(pairs) + 1
+                curses.init_pair(index, *pair)
+                pairs[pair] = curses.color_pair(index)
+            styles[key] = (styles[key] & ~curses.A_REVERSE) | pairs[pair]
+    if 'normal' in palette:
+        with suppress(curses.error):
+            screen.bkgd(' ', styles['normal'])
+    return styles
+
+
+def terminal(screen, controller, curses, render, crew=False):
     with suppress(curses.error):
         curses.curs_set(0)
     screen.timeout(250)
-    styles = dict(normal=0, dim=0, heading=curses.A_BOLD, highlight=curses.A_REVERSE,
-                  accent=curses.A_BOLD, good=0, warn=curses.A_BOLD, bad=curses.A_BOLD)
-    if 'NO_COLOR' not in os.environ and curses.has_colors():
-        for index, (key, color) in enumerate((('accent', curses.COLOR_CYAN), ('good', curses.COLOR_GREEN),
-                                               ('warn', curses.COLOR_YELLOW), ('bad', curses.COLOR_RED)), 1):
-            with suppress(curses.error):
-                curses.init_pair(index, color, curses.COLOR_BLACK)
-                styles[key] |= curses.color_pair(index)
+    styles = theme(screen, curses)
+    poll = CrewPoll() if crew else None
     keys = {curses.KEY_UP: 'up', curses.KEY_DOWN: 'down', curses.KEY_ENTER: 'enter'}
     refreshed = animated = time.monotonic()
     while True:
         now = time.monotonic()
+        roster = poll.poll(now, controller.demo) if poll else DEMO_CREW if controller.demo else ()
         if not controller.demo and now - refreshed >= 2:
             controller.update(controller.source.read())
             refreshed = now
@@ -308,17 +382,25 @@ def terminal(screen, controller, curses, render):
             controller.message = 'Window too small to confirm.'
         if controller.help:
             label = 'DEMO' if controller.demo else 'LOCAL'
-            lines = [[(line, 'normal')] for line in (f'{label} | Factory floor help', 'Arrows/j/k: move',
-                     'Enter: toggle details | Esc: back', 'Tab: filter | Space: freeze',
-                     'Todo shows board state, not dispatch.', 'Waiting: Backlog, unmet prerequisites,',
-                     'or unreconciled claims and results.',
-                     'p then y: pause/resume watch (LOCAL only)', 'd: switch LOCAL / DEMO', '? or Esc: close help | q: quit')]
+            lines = [[(f' {label} ', 'selected'), ('  FACTORY FLOOR / HELP', 'brand')],
+                     [(' Arrows / j k ', 'key'), ('  Move', 'normal')],
+                     [(' Enter ', 'key'), ('  Details   ', 'normal'), (' Tab ', 'key'), ('  Filter', 'normal')],
+                     [(' Space ', 'key'), ('  Freeze animation', 'normal')],
+                     [(' p then y ', 'key'), ('  Pause/resume watch (LOCAL only)', 'normal')],
+                     [(' d ', 'key'), ('  Switch LOCAL / DEMO', 'normal')],
+                     [(' ? / Esc ', 'key'), ('  Back   ', 'normal'), (' q ', 'key'), ('  Quit', 'normal')],
+                     [('Todo shows board state, not dispatch.', 'ice')],
+                     [('Waiting includes unmet dependencies and held work.', 'muted')],
+                     [('DEMO crew is simulated. LOCAL Rex is opt-in.', 'gold')]]
         else:
+            message = controller.display_message
+            if poll and not controller.demo and poll.status:
+                message = ' | '.join(filter(None, (poll.status, message)))
             lines = render(max(0, width - 1), height, controller.rows, controller.selected, controller.snapshot.paused,
                            controller.tick, demo=controller.demo, detail=controller.detail,
                            filter_name=FILTERS[controller.filter],
-                           message=controller.display_message if controller.pending is None else '',
-                           running=controller.running)
+                           message=message if controller.pending is None else '',
+                           running=controller.running, crew=roster)
         screen.erase()
         for y, line in enumerate(lines[:height]):
             x = 0
@@ -347,7 +429,7 @@ def terminal(screen, controller, curses, render):
             return
 
 
-def launch(find_root, project, demo=False):
+def launch(find_root, project, demo=False, *, crew=False):
     controller = Controller(lambda: LocalData(find_root(), project), demo)
     controller.update(Snapshot() if demo else controller.source.read())
     if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('TERM') not in (None, '', 'dumb'):
@@ -357,8 +439,14 @@ def launch(find_root, project, demo=False):
         except ImportError:
             pass
         else:
+            if 'crew' not in signature(render).parameters:
+                legacy_render = render
+
+                def render(*args, crew=(), **kwargs):
+                    return legacy_render(*args, **kwargs)
+
             try:
-                curses.wrapper(terminal, controller, curses, render)
+                curses.wrapper(terminal, controller, curses, render, crew)
                 return
             except curses.error:
                 pass

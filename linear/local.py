@@ -200,7 +200,7 @@ def operate(args):
                 return None
             return common / 'tresor-local'
 
-        launch(find_root, PROJECT, args.demo)
+        launch(find_root, PROJECT, args.demo, crew=args.crew)
         return
 
     from local_board import LocalBoard
@@ -269,7 +269,9 @@ def main(argv=None):
     add.add_argument('title')
     add.add_argument('--path', action='append', required=True)
     add.add_argument('--after', action='append', default=[])
-    commands.add_parser('tui').add_argument('--demo', action='store_true')
+    tui = commands.add_parser('tui')
+    tui.add_argument('--demo', action='store_true', help='Start in the simulated shift.')
+    tui.add_argument('--crew', action='store_true', help='Show Rex crew status in local mode.')
     for name in ('preview', 'status', 'inspect', 'pause', 'resume', 'retry', 'accept', 'run', 'watch'):
         command = commands.add_parser(name)
         if name == 'status':
