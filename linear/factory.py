@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+import factory_publish
 from factory_board import Board
 from factory_claims import Claims
 from factory_alerts import Alerts
@@ -205,12 +206,16 @@ class Shift:
             WHERE project=? AND goal=? AND repo=? AND issue=? ORDER BY rowid DESC LIMIT 1''',
             self.claims.project, self.goal, self.repo, issue)
 
-    def eligible_state(self, card):
+    def eligible_state(self, card, cards):
         if card['state'] == 'Todo':
             return True
-        if card['state'] != 'Backlog' or card['id'] not in self.explicit:
+        if card['state'] != 'Backlog':
             return False
         prior = self.latest(card['id'])
+        if prior and prior['outcome'] == 'blocked':
+            return self.peer_resolved(card, cards)
+        if card['id'] not in self.explicit:
+            return False
         if not prior:
             return self.auto_backlog
         if (self.mode != 'patch' or not self.repairs or prior['outcome'] != 'verification_failed'
@@ -234,22 +239,31 @@ class Shift:
     def stopped(self):
         return self.pause.exists() or not self.claims.valid('lead', self.lead)
 
+    def valid_prerequisites(self, card, cards):
+        try:
+            self.prompt(card, cards)
+        except (WorkerError, OSError, ValueError, TypeError, KeyError, RecursionError):
+            return False
+        return True
+
     def queue(self, cards, *, reserved=None):
         """Return the same dispatch decisions for both operator preview and execution."""
         self.discover(cards)
         pending_results = self.finals.pending()
         conflicts = self.finals.conflicts()
+        publications = factory_publish.uncertain(self.claims.store, self.claims.project)
+        unsettled = pending_results | conflicts | publications
         active = {r['issue']: r for r in self.claims.active() if r['issue'] not in ('lead', reserved)}
         now = time.time()
         stale = {i for i, row in active.items() if row['expires'] <= now}
-        occupied = set(active) | pending_results | conflicts
+        occupied = set(active) | unsettled
         occupied.update(i for i in self.scopes if cards.get(i, {}).get('state') in ('In Progress', 'In Review'))
         occupied.discard(reserved)
         slots = self.workers - len(active.keys() - pending_results - conflicts - stale)
         spent = self.claims.spent()
         turns = self.limit - spent
         self.reasons = set()
-        if pending_results or conflicts or stale:
+        if unsettled or stale:
             self.reasons.add('recovery')
         order = {mid: n for n, mid in enumerate(self.board.milestones)}
         ready, lines = [], {'Now': [], 'Next': [], 'Blocked': [], 'Needs review': []}
@@ -258,11 +272,14 @@ class Shift:
             card = cards.get(issue, {})
             return order.get(card.get('milestone'), len(order)), card.get('priority') or 5, issue
 
-        for issue in sorted(self.scopes.keys() | active.keys() | pending_results | conflicts, key=rank):
+        for issue in sorted(self.scopes.keys() | active.keys() | unsettled, key=rank):
             if reserved is not None and issue != reserved:
                 continue
             card = cards.get(issue)
             label = card['identifier'] if card else issue
+            if issue in publications:
+                lines['Blocked'].append(f'{label}: publication unresolved; inspect before retrying')
+                continue
             if issue in pending_results or issue in conflicts:
                 run = active.get(issue, {}).get('run', '')
                 step = 'conflict; inspect before reconcile' if issue in conflicts else 'delivery pending; flush'
@@ -279,7 +296,7 @@ class Shift:
                 continue
             state = card['state']
             pending = [cards.get(i, {}).get('identifier', i) for i in card['blockers']
-                       if cards.get(i, {}).get('state') != 'Done' or i in active or i in pending_results or i in conflicts]
+                       if cards.get(i, {}).get('state') != 'Done' or i in active or i in unsettled]
             if state == 'In Review':
                 self.reasons.add('review')
                 lines['Needs review'].append(label)
@@ -293,7 +310,7 @@ class Shift:
             elif state == 'In Progress':
                 reason = 'In Progress without a claim; inspect before moving to Backlog'
                 self.reasons.add('recovery')
-            elif not self.eligible_state(card) or card['delegate']:
+            elif card['delegate'] or not self.eligible_state(card, cards):
                 reason = 'already delegated' if card['delegate'] else state
                 if not card['delegate'] and state == 'Backlog' and self.latest(issue):
                     reason = 'Backlog; inspect the last run before requeuing'
@@ -308,6 +325,9 @@ class Shift:
                 reason = 'turn limit'
             elif slots <= 0:
                 reason = 'worker limit'
+            elif card['blockers'] and not self.valid_prerequisites(card, cards):
+                reason = 'prerequisite evidence unavailable; inspect the prerequisite handoff'
+                self.reasons.add('recovery')
             else:
                 ready.append(issue)
                 occupied.add(issue)
@@ -396,8 +416,8 @@ class Shift:
                     if issue in self.finals.conflicts():
                         raise WorkerError('Move the conflicted issue to Backlog before reconciling.')
                     self.board.transition(issue, state, 'Backlog')
-                self.notify(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
-                            run + ':recovery')
+                self.reporter.notify(issue, f'BLOCKED Interrupted run `{run}`. Inspect local artifacts before retrying.',
+                                     run + ':recovery')
             self.claims.store.save('INSERT OR IGNORE INTO factory_result VALUES (?,?,?,?,?,?,?,?,?)',
                                    self.claims.project, self.goal, self.repo, issue, run, '',
                                    fingerprint(card) if card else '', 'failed', None)
@@ -671,8 +691,10 @@ class Shift:
             if not open_goal(cards[self.goal]):
                 return 'Goal closed.'
             self.discover(cards)
+            if isinstance(self.board, Board):
+                await self.board_write(factory_publish.recover_notices, self.claims.store, self.board, self.claims.project)
             await self.board_write(self.finals.flush)
-            await asyncio.to_thread(self.flush_reports)
+            await asyncio.to_thread(self.reporter.flush, strict=False)
             jobs = {}
             offline = False
             try:
@@ -801,7 +823,7 @@ class Shift:
                 await self.board_write(self.board.transition, issue, card['state'], 'In Progress')
                 accepted = True
                 body = f'[{worker} · {run} · {stamp()}] CLAIM ({self.mode})'
-                await self.board_write(self.notify, issue, body, run + ':claim')
+                await self.board_write(self.reporter.notify, issue, body, run + ':claim')
                 current = await asyncio.to_thread(self.read_board)
                 if (not self.launchable(current, goal, card, run, scopes[issue], 'In Progress')
                         or not self.claims.spend(self.limit, self.turns)):
@@ -844,23 +866,11 @@ class Shift:
                 except TimeoutError:
                     pass
 
-    def flush_reports(self):
-        try:
-            self.reporter.flush()
-        except (WorkerError, OSError):
-            pass
-
-    def notify(self, issue, body, key):
-        try:
-            getattr(self.reporter, 'notify', self.reporter.post)(issue, body, key)
-        except (WorkerError, OSError):
-            pass
-
     def summarize(self, cards, summary):
         previous = next((msg for msg in reversed(cards[self.goal]['comments']) if msg.startswith('Grandmaster\n')), '')
         body = 'Grandmaster\n\n' + summary
         if previous != body and not self.stopped():
-            self.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
+            self.reporter.notify(self.goal, body, f'summary:{len(cards[self.goal]["comments"])}')
 
 
 def configured_shift(root, linear):

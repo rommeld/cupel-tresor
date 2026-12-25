@@ -36,6 +36,7 @@ class Finals:
                 status TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY (project, issue, run))''')
             if 'summary' not in {row['name'] for row in db.execute('PRAGMA table_info(factory_final)')}:
                 db.execute('ALTER TABLE factory_final ADD COLUMN summary TEXT')
+            self._reject_conflicts(db)
 
     def stage(self, card, run, target, body, peer=None, *, record=None):
         """Record the intent; render the handoff from fixed status, never caller text."""
@@ -96,8 +97,18 @@ class Finals:
         return self.project, row['issue'], row['run']
 
     def _status(self, row, status):
-        self.store.save('UPDATE factory_final SET status=? WHERE project=? AND issue=? AND run=?',
-                        status, *self._key(row))
+        with self.store.db() as db:
+            db.execute('UPDATE factory_final SET status=? WHERE project=? AND issue=? AND run=?',
+                       (status, *self._key(row)))
+            if status == 'conflict':
+                self._reject_conflicts(db)
+
+    def _reject_conflicts(self, db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_result'").fetchone():
+            db.execute('''UPDATE factory_result SET outcome='failed', artifact=NULL
+                          WHERE (outcome IS NOT 'failed' OR artifact IS NOT NULL)
+                          AND (project, issue, run) IN (SELECT project, issue, run FROM factory_final
+                                                       WHERE project=? AND status='conflict')''', (self.project,))
 
     def _claim(self, row):
         if not self.store.one('SELECT 1 FROM factory_claim WHERE project=? AND issue=? AND run=?', *self._key(row)):
