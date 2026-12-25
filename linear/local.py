@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 from uuid import NAMESPACE_URL, uuid5
 
 from factory import Shift
+from factory_alerts import MESSAGES
 from factory_claims import Claims
 from linear_agent import Store
 from linear_agent_worker import WorkerError
@@ -18,6 +20,17 @@ from linear_agent_worker import WorkerError
 REPO = 'local/repo'
 PROJECT = str(uuid5(NAMESPACE_URL, 'tresor-local'))
 MAX_TURNS = 1000000
+
+
+class LocalAlerts:
+    def __init__(self):
+        self.active = set()
+
+    def update(self, reasons):
+        active = {'offline', 'recovery', 'blocked'}.intersection(reasons)
+        for reason in sorted(active - self.active):
+            print(f'Local watch: {MESSAGES[reason]}', file=sys.stderr, flush=True)
+        self.active = active
 
 
 def checkout(path):
@@ -143,6 +156,7 @@ def operate(args):
 
             shift.runner = ScopedRunner(LocalRunner(repo, root), shift)
             if args.command == 'watch':
+                shift.alerts = LocalAlerts()
                 print('Watching local tasks. Use status to inspect worktrees.', flush=True)
                 asyncio.run(shift.watch(asyncio.Event()))
             else:
