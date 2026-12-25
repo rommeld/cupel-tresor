@@ -256,8 +256,6 @@ class FactoryTest(unittest.IsolatedAsyncioTestCase):
                 Bridge(None, None, None, set(), workers=workers)
 
     async def test_two_worker_factory_serial_baseline(self):
-        # Issues describe the scenario, not a scheduler. Only A and B are delegated
-        # to the shared Cupel app in this replay. See factory-scenario.md for the target.
         workspace, cupel, human = (uid() for _ in range(3))
         goal = "Ship C."
         issues = {

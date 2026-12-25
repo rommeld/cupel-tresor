@@ -237,12 +237,13 @@ class Linear:
         if not result["agentSessionUpdate"]["success"]:
             raise WorkerError("Linear did not confirm the PR link.")
 
-    def delegated(self, session):
+    def delegated(self, session, issue_id=None):
         result = self.graph("""query($id: String!) { agentSession(id:$id) {
-            appUser { id } issue { delegate { id } }
+            appUser { id } issue { id delegate { id } }
         } }""", {"id": session}, self.token())["agentSession"]
         issue = result.get("issue") or {}
-        return (issue.get("delegate") or {}).get("id") == result["appUser"]["id"]
+        return ((issue_id is None or issue.get('id') == issue_id) and
+                (issue.get("delegate") or {}).get("id") == result["appUser"]["id"])
 
 
 def identifier(value):
@@ -407,8 +408,16 @@ class Bridge:
         args = text.split(maxsplit=2)
         command = args[0] if args and row["action"] == "prompted" else ""
         edit = command == "/implement"
-        if edit and (row["actor"] not in self.delegates or not self.runner.publisher):
+        if (edit or command == '/promote') and (row["actor"] not in self.delegates or not self.runner.publisher):
             return "error", "You are not authorized to request implementation in this pilot.", None
+        if command == '/promote':
+            if len(args) != 2 or not ID.fullmatch(args[1]) or 'factory' not in self.linear.config:
+                return 'elicitation', 'Use /promote RUN_UUID on the delegated factory issue.', None
+            from factory import configured_shift
+            shift = configured_shift(self.runner.root, self.linear)
+            url = await asyncio.to_thread(shift.promote, args[1], self.runner, cancelled,
+                                          lambda issue: self.linear.delegated(row['session'], issue))
+            return 'response', 'Verified draft is ready for human review.', url
         session = self.store.one("SELECT * FROM session WHERE id=?", row["session"])
         name = session["repo"]
         repos = self.runner.repos
@@ -530,7 +539,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("command", choices=("serve", "authorize", "factory"))
-    parser.add_argument("action", nargs="?", choices=("setup", "preview", "plan", "apply", "run", "pause", "resume",
+    parser.add_argument("action", nargs="?", choices=("setup", "preview", "plan", "apply", "run", "watch", "pause", "resume",
                                                       "flush", "reconcile"))
     parser.add_argument("reference", nargs="?", help="goal identifier, approved plan filename or expired run UUID")
     args = parser.parse_args()
@@ -591,10 +600,12 @@ def make_runner(root, config, *, factory=False):
 def serve(root, config, store, linear):
     store.bind_workspace(config["workspace"])
     runner = make_runner(root, config)
-    reporter = None
+    shift = None
     if 'factory' in config:
         from factory import configured_shift
-        reporter = configured_shift(root, linear).reporter
+        shift = configured_shift(root, linear)
+        if config['factory'].get('watch') is True:
+            shift.runner = make_runner(root, config, factory=True)
     bridge = Bridge(store, linear, runner, {identifier(user) for user in config.get("implementation_users", [])},
                     workers=config.get("workers", 1))
     store.save("UPDATE event SET state='reply',kind='error',body=? WHERE state='running'",
@@ -610,8 +621,10 @@ def serve(root, config, store, linear):
             thread = threading.Thread(target=http.serve_forever)
             thread.start()
             tasks = [asyncio.create_task(task()) for task in (bridge.ack, bridge.replies, bridge.work, stopped.wait)]
-            if reporter:
-                tasks.append(asyncio.create_task(reporter.deliver(report)))
+            if shift and shift.runner:
+                tasks.append(asyncio.create_task(shift.watch(stopped)))
+            elif shift:
+                tasks.append(asyncio.create_task(shift.reporter.deliver(report)))
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:

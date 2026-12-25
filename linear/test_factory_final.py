@@ -1,0 +1,120 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from uuid import uuid4
+
+from demo import DemoBoard
+from factory_claims import Claims
+from factory_final import Finals
+from linear_agent import Store
+from linear_agent_worker import WorkerError
+
+
+class LossyBoard(DemoBoard):
+    def __init__(self):
+        super().__init__()
+        self.fail = None
+
+    def _after(self, operation, issue):
+        if self.fail == (operation, issue):
+            self.fail = None
+            raise WorkerError('Lost response after commit.')
+
+    def comment(self, issue, body, key):
+        super().comment(issue, body, key)
+        self._after('comment', issue)
+
+    def block(self, issue, blocker):
+        super().block(issue, blocker)
+        self._after('block', issue)
+
+    def transition(self, issue, expected, state):
+        super().transition(issue, expected, state)
+        self._after('transition', issue)
+
+
+class FinalsTest(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / 'state.db'
+        self.board = LossyBoard()
+        self.board.project = str(uuid4())
+        self.a, self.b, self.peer = map(self.board.add, ('A', 'B', 'Peer'))
+        self.reopen()
+
+    def reopen(self):
+        self.claims = Claims(Store(self.path), self.board.project)
+        self.finals = Finals(self.board, self.claims, [self.a, self.b, self.peer])
+
+    def start(self, issue):
+        card = self.board.read()[issue]
+        run = self.claims.acquire(issue, 'worker', 600)
+        self.board.transition(issue, 'Todo', 'In Progress')
+        return card, run
+
+    def test_partial_delivery_retries_after_restart_without_stalling_siblings(self):
+        card, run = self.start(self.a)
+        self.finals.stage(card, run, 'Backlog', 'Untrusted fixture output', peer=self.peer)
+        self.finals.stage(*self.start(self.b), 'In Review', 'Untrusted fixture output')
+        self.assertEqual(self.finals.pending(), {self.a, self.b})
+        self.assertFalse(self.board.messages)
+
+        failures = [('block', self.a), ('comment', self.peer), ('comment', self.a), ('transition', self.a)]
+        for operation, issue in failures:
+            with self.subTest(operation=operation, issue=issue):
+                self.board.fail = operation, issue
+                self.finals.flush()
+                self.assertIsNone(self.board.fail)
+                self.assertEqual(self.finals.pending(), {self.a})
+                self.assertEqual(self.finals.conflicts(), set())
+                self.assertEqual(self.board.cards[self.b]['state'], 'In Review')
+                self.assertEqual([row['run'] for row in self.claims.active()], [run])
+                self.reopen()
+
+        self.claims.store.save('UPDATE factory_claim SET expires=0 WHERE run=?', run)
+        self.finals.flush()
+        self.finals.flush()
+        self.assertEqual(self.finals.pending(), set())
+        self.assertEqual(self.claims.active(), [])
+        self.assertEqual(self.board.cards[self.a]['state'], 'Backlog')
+        self.assertEqual(self.board.cards[self.a]['blockers'], [self.peer])
+        self.assertEqual(len(self.board.messages), 3)
+        self.assertNotIn('Untrusted fixture output', str(self.board.messages))
+
+    def test_changed_cards_conflict_without_delivery(self):
+        for field, value in [('assignee', str(uuid4())), ('delegate', str(uuid4())),
+                             ('description', 'New acceptance criteria'), ('state', 'Canceled'),
+                             ('state', 'In Review')]:
+            with self.subTest(field=field, value=value):
+                issue = self.a
+                card, run = self.start(issue)
+                self.finals.stage(card, run, 'In Review', '')
+                self.board.cards[issue][field] = value
+                self.finals.flush()
+                self.reopen()
+                self.assertEqual(self.finals.conflicts(), {issue})
+                self.assertEqual(self.finals.pending(), set())
+                self.assertEqual(self.board.cards[issue][field], value)
+                self.assertTrue(self.claims.valid(issue, run))
+                self.assertTrue(self.claims.release(issue, run))
+                self.board.cards[issue] = card
+        self.assertFalse(self.board.messages)
+
+    def test_project_mismatch_blocks_delivery(self):
+        self.finals.stage(*self.start(self.a), 'In Review', '')
+        self.board.project = str(uuid4())
+        self.finals.flush()
+        self.assertEqual(self.finals.conflicts(), {self.a})
+        self.assertEqual(self.board.cards[self.a]['state'], 'In Progress')
+        self.assertFalse(self.board.messages)
+
+    def test_replaced_claim_cannot_deliver_or_release_new_run(self):
+        card, run = self.start(self.a)
+        self.finals.stage(card, run, 'In Review', '')
+        self.assertTrue(self.claims.release(self.a, run))
+        replacement = self.claims.acquire(self.a, 'worker', 600)
+        self.finals.flush()
+        self.assertEqual(self.finals.conflicts(), {self.a})
+        self.assertEqual(self.finals.pending(), set())
+        self.assertTrue(self.claims.valid(self.a, replacement))
+        self.assertEqual(self.board.cards[self.a]['state'], 'In Progress')
+        self.assertFalse(self.board.messages)

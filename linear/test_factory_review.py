@@ -13,8 +13,9 @@ import unittest
 from linear_agent_worker import ACP, Publisher, Runner, Stopped, WorkerError
 
 
+MARKER = "SYNTHETIC_REVIEW_MARKER"
 PASS = ("VERDICT: PASS\nEvidence: README.md changes blue to green and becomes executable; "
-        "old.txt is removed and new.bin contains ff 00.")
+        f"old.txt is removed and new.bin contains ff 00. {MARKER}")
 
 
 class FixtureWorker:
@@ -127,7 +128,8 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.worker.before, self.worker.after, self.worker.binary),
                          (b"blue\n", b"green\n", b"\xff\0"))
         self.assertIn(self.revision, self.worker.prompt)
-        self.assertEqual(review, PASS)
+        self.assertNotIn(MARKER, f"{review}")
+        self.assertEqual(review.evidence, PASS)
         self.assertEqual(self.worker.sessions, ["1", "2"])
         editor, reviewer = self.worker.connections
         self.assertEqual((editor[2], reviewer[2]), (True, False))
@@ -135,7 +137,7 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(editor[1], reviewer[1])
         self.assertEqual(self.publisher.writes, [])
 
-    async def test_handoff_reports_review_and_rechecks_after_review(self):
+    async def test_handoff_uses_only_metadata_and_rechecks_after_review(self):
         delegated = False
         checked = []
 
@@ -156,8 +158,10 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(route, "/pulls")
         self.assertTrue(draft["draft"])
         for handoff in (answer, draft["body"]):
-            for evidence in (self.revision, "CI: unknown", "blue to green", "No repository tests ran"):
-                self.assertIn(evidence, handoff)
+            for private in (MARKER, "README.md", "old.txt", "new.bin"):
+                self.assertNotIn(private, handoff)
+            for metadata in (self.revision, "Changed files: 3", "Independent review: PASS"):
+                self.assertIn(metadata, handoff)
 
     async def test_review_fails_closed_before_authorization_or_writes(self):
         for answer, stop in (("Looks good", "end_turn"), ("VERDICT: PASS", "end_turn"),

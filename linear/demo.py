@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+import json
 from pathlib import Path
 import tempfile
 import uuid
@@ -62,7 +63,7 @@ class DemoCrew:
         # The first two workers must overlap before either can finish.
         if not card['blockers']:
             await asyncio.wait_for(self.pair.wait(), 5)
-        return 'Fixture check passed. Ready for human review.', None
+        return json.dumps(dict(version=1, outcome='completed', evidence='Fixture check passed.')), None
 
 
 async def demo():
