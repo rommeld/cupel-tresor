@@ -1,6 +1,8 @@
 import base64
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from uuid import uuid4
@@ -293,6 +295,44 @@ class PromotionTest(unittest.TestCase):
         with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
             self.promote(run='alternate', artifact='other-artifact')
         self.assertEqual(len(self.publisher.writes), writes)
+
+    def test_hard_exit_after_draft_write_recovers_only_the_inspection_notice(self):
+        marker = self.store.path.with_name('fixture-draft-written')
+        child = subprocess.run([sys.executable, '-B', '-c', '''
+import os
+from pathlib import Path
+import sys
+from test_factory_publish import FixtureBoard, FixturePublisher, PromotionTest, Store
+
+class CrashAfterDraft(FixturePublisher):
+    def api(self, repo, path, token, body=None):
+        response = super().api(repo, path, token, body)
+        if path == '/pulls' and body is not None:
+            assert self.pr is not None
+            Path(sys.argv[3]).touch()
+            os._exit(73)
+        return response
+
+case = PromotionTest()
+case.store = Store(Path(sys.argv[1]))
+case.board = FixtureBoard()
+case.board.issue = sys.argv[2]
+case.publisher = CrashAfterDraft()
+case.stopped = False
+case.promote()
+''', str(self.store.path), self.board.issue, str(marker)], cwd=Path(__file__).resolve().parent, timeout=10)
+        self.assertEqual(child.returncode, 73)
+        self.assertTrue(marker.exists())
+        self.store = Store(self.store.path)
+        self.assertEqual(uncertain(self.store, self.board.project), {self.board.issue})
+        self.assertEqual(self.store.one('SELECT head, notified FROM factory_promotion'), {'head': HEAD, 'notified': 0})
+        for _ in range(2):
+            recover_notices(self.store, self.board, self.board.project)
+        self.assertEqual(self.board.comments, [(self.board.issue, INSPECTION,
+                                               f'status:project:{self.board.issue}:run:inspection')])
+        with self.assertRaisesRegex(WorkerError, 'Unresolved promotion'):
+            self.promote()
+        self.assertEqual(self.publisher.writes, [])
 
 
 if __name__ == '__main__':
