@@ -1,143 +1,89 @@
-# Run the private Cupel Linear pilot
+# Operate the private Cupel pilot
 
-Tresor owns the bridge, credentials, and pilot deployment. Cupel supplies only `cupel-acp` over stdio. The existing Linear MCP integration in Cupel is separate.
+## Set up the bridge
 
-Use a dedicated Linux service account and Docker daemon, not a personal checkout or credential store. The bridge listens on localhost. Put a TLS proxy in front of it and forward only `/linear/webhook` and `/linear/oauth/callback`. Limit request bodies to 768 KiB and disable URL query logging for the OAuth callback.
+Use a dedicated Linux account and Docker daemon. Run commands from the repository root. Proxy only `/linear/webhook` and `/linear/oauth/callback` over HTTPS to `127.0.0.1:8795`. Limit bodies to 768 KiB and disable callback query logging.
 
-## Prepare the worker and repository
-
-1. From the Tresor repository root, build the worker image from the pinned Cupel revision. The named Git context keeps personal checkouts out of the build.
-
-   ```sh
+```sh
 	docker build --build-context "cupel=https://github.com/rommeld/cupel.git#$(cat linear/cupel-revision)" \
 		-f linear/Dockerfile -t cupel-linear-worker ./linear
 	docker image inspect -f '{{.Id}}' cupel-linear-worker
 	docker network create --internal cupel-inference
-   ```
+```
 
-2. Attach a dedicated inference gateway to `cupel-inference`. Configure it to forward only inference requests to the approved model endpoint. Keep provider credentials in the gateway. Do not put an outbound proxy, GitHub token, Linear token, Docker socket, or human credential on this network. The worker uses a read-only image, an unprivileged user, and only the mounts created by the bridge.
-3. Give the service account an operator-managed bare mirror of each pilot repository. The account must not depend on a human's Git credentials. Keep the mirror's `refs/heads/main` current, or use the repository's actual default branch in the configuration. Only tracked regular files enter the snapshot. Symlinks and submodule contents are not mounted.
-4. Create an operator-owned state directory with mode `0700`. Create a separate worker configuration directory with `models.json` and `settings.json`. Describe the dedicated HTTPS gateway as a model in `models.json`. Use `{}` for `settings.json` if the gateway needs no key. Neither file should contain Linear, GitHub, or personal credentials.
+Attach only a dedicated HTTPS inference gateway to the worker network besides the workers. Set request and token limits there. Keep provider credentials in the gateway. Never give workers an outbound proxy, app or repository tokens, personal credentials, or the Docker socket. Keep each allowlisted branch current in an operator-managed bare mirror. Only tracked regular files enter the snapshot. Put `models.json` and `settings.json` in a separate worker config directory. Point the model at the gateway and use `{}` for settings if none are needed.
 
-## Install Cupel in Linear
+Register a private Linear OAuth app with the public HTTPS callback and webhook URLs. Enable agent session events. Keep `bridge.json`, secret files, and operator-owned state outside the repository. State must have mode `0700`. Keep proposals, patches, transcripts, reports, and backups private and apply your retention policy.
 
-1. Create a private OAuth app named **Cupel** and upload [the Cupel icon](https://github.com/rommeld/cupel/blob/main/.github/cupel-logo.png). Register the HTTPS callback URL and public `/linear/webhook` endpoint. Enable **Agent session events**. Save the client secret and webhook signing secret in separate private files.
-2. Write a bridge configuration. Replace the example paths and IDs. Keep credential files outside the worker configuration and outside the mirrors.
+Save this configuration with local values in place of placeholders:
 
-   ```json
+```json
 	{
 	  "state": "/srv/cupel/state",
-	  "workspace": "00000000-0000-0000-0000-000000000001",
-	  "team": "00000000-0000-0000-0000-000000000002",
-	  "project": "00000000-0000-0000-0000-000000000003",
-	  "preflight_repository": "team/code",
-	  "client_id": "YOUR_LINEAR_CLIENT_ID",
+	  "workspace": "WORKSPACE_UUID",
+	  "team": "TEAM_UUID",
+	  "project": "PROJECT_UUID",
+	  "preflight_repository": "example/code",
+	  "client_id": "APP_CLIENT_ID",
 	  "redirect_uri": "https://cupel.example.com/linear/oauth/callback",
 	  "linear_client_secret_file": "/srv/cupel/credentials/linear-client",
 	  "linear_webhook_secret_file": "/srv/cupel/credentials/linear-webhook",
-	  "worker_image": "sha256:REPLACE_WITH_IMAGE_ID",
+	  "worker_image": "sha256:WORKER_IMAGE_ID",
 	  "worker_network": "cupel-inference",
 	  "worker_config": "/srv/cupel/worker-config",
 	  "model": "pilot-model",
-	  "repositories": {"team/code": {"mirror": "/srv/cupel/mirrors/code.git", "branch": "main"}},
+	  "repositories": {"example/code": {"mirror": "/srv/cupel/mirrors/code.git", "branch": "main"}},
 	  "pr_enabled": false
 	}
-   ```
+```
 
-3. Start the bridge and generate a one-use authorization URL. Open the URL as the pilot workspace admin within ten minutes. The bridge checks that the token belongs to the configured workspace and an app user. It stores and refreshes the installation token in its private SQLite database. Re-run `authorize` when the service reports that the installation was revoked.
-
-   ```sh
-	python3 linear/linear_agent.py /srv/cupel/bridge.json serve
-	python3 linear/linear_agent.py /srv/cupel/bridge.json authorize
-   ```
-
-   Use a new state directory when changing workspaces. The bridge refuses to start or authorize with a database bound to a different workspace.
-
-4. Run the operator preflight before using the app on pilot work. If the read checks pass, run the approved scratch smoke test before rollout. On the pilot host, verify the read-only checkout mount, credential separation, and internal network. The bridge stores prompts and transcripts. Limit pilot membership and apply the workspace's data retention policy to the state directory and backups.
-
-## Check access as the operator
-
-Run the preflight on the bridge host as the service account. Set `team` and `project` to Linear UUIDs and `preflight_repository` to a key in `repositories`. The [factory reporter](factory.md) also uses `team` and `project`. These fields do not limit where the ordinary bridge accepts webhooks.
+Start `serve` in one terminal. Run `authorize` in another and open the one-use URL as the workspace admin within ten minutes. Do not share the URL. Use a separate installation and state directory for a different workspace.
 
 ```sh
+	python3 linear/linear_agent.py /srv/cupel/bridge.json serve
+	python3 linear/linear_agent.py /srv/cupel/bridge.json authorize
 	python3 linear/linear_preflight.py /srv/cupel/bridge.json
 ```
 
-The command checks the local bare mirror and branch without fetching anything. It does not check GitHub access. It opens the existing state database read-only and uses the stored app access token for GraphQL queries. It does not refresh tokens, start a worker, or print credentials or issue content. A working Linear MCP connection in the Cupel CLI is not evidence that the private app is installed.
+Preflight checks the stored app's read access, not factory write permissions. Use `--sample-issue "$sample_uuid"` for a known issue with a comment and blocker. For denied reads, check app visibility before changing grants. The bridge refreshes expired tokens; rerun `authorize` if the installation was revoked and the admin approves. Team and project settings scope factory operations, not ordinary bridge webhooks.
 
-The command samples the first visible issue in the configured team and project by default. Pass `--sample-issue UUID` to select an issue with a known comment and blocker. The command confirms the issue's team and project before it reads comments or relations.
+Before rollout, verify host isolation. Set `scratch_issue` to an approved scratch issue in the target project, keep the human assigned, and leave PRs off. Run `python3 linear/linear_preflight.py /srv/cupel/bridge.json --smoke`. At the prompt, mention `@Cupel` or delegate on that issue. Find the fresh acknowledged session locally and enter its UUID at the prompt:
 
-The report uses four statuses:
-
-- `observed`: The configured target or sampled action passed its check. The result does not cover other records or teams.
-- `missing`: The expected installation, identity, target, or access was absent or denied. A not-found response does not distinguish an absent record from a hidden record.
-- `unverified`: The check did not run or could not prove access. An empty sample, expired token, or API error without a clear denial can produce this status.
-- `unsupported`: The bridge has no path for the action. The preflight does not test whether Linear would grant it.
-
-Exit `0` means all scope and sampled read checks were `observed`. With `--smoke`, the session, acknowledgement author, and assignee checks must also pass. Exit `1` means at least one of those checks did not pass. Invalid arguments or target UUIDs exit `2`.
-
-`Linear.authorize` requests `actor=app` with `read,write,app:mentionable,app:assignable`. The request does not prove which grants are active. No private workspace has been checked for this capability inventory. The table shows what the bridge supports and what the operator must verify.
-
-| Action | Required access or setup | What the preflight can observe |
-| --- | --- | --- |
-| Read milestones | `read` and visibility into the configured project | A milestone ID from the project. An empty result is unverified. |
-| Read issues | `read` and visibility into the configured team and project | One issue ID whose team and project match the target. An empty result is unverified. |
-| Read blockers | `read` and issue relation visibility | Both relation connections on the sampled issue, with a `blocks` relation among the first ten in either direction. No blocker in the sample is unverified. |
-| Read comments | `read` and issue comment visibility | One comment ID on the sampled issue. No comment in the sample is unverified. |
-| Post updates in a session | `write` and access to the agent session | The smoke test confirms an acknowledgement authored by the installed app actor. Unverified by default. |
-| Post issue comments | Linear write access for issue comments | Factory reporter only. Grant unverified. Formal project updates remain manual. |
-| Change issue state | Linear write access to update the issue | Factory only. Grant unverified. |
-| Create issues and link blockers | Linear write access to create issues and relations in the target team | Factory only. Grants unverified. |
-| Start sessions by mention or delegation | `app:mentionable` or `app:assignable`, respectively, and agent session webhook delivery | The smoke test confirms a fresh session for the trigger used. Unverified by default. |
-| Start sessions directly as the app | A separate session creation path | Unsupported by the bridge. Grant unverified. |
-
-If the installation is missing or denied, have the workspace admin check the private app installation and the bridge's bound workspace. Follow the install steps if the admin confirms authorization is needed. If the token is expired, the preflight does not rotate it. The bridge refreshes its token when it next needs it. For a denied read, check the app's team and project visibility before you consider scope changes. An empty sample is not a reason to grant more access. Arrange a populated sample in the pilot before you count that capability as verified.
-
-## Verify an approved scratch session
-
-Use only a scratch issue approved by the workspace admin in the configured team and project. Set `scratch_issue` to its UUID in `bridge.json`. Keep `pr_enabled` set to `false`, leave a human assigned, and start the bridge. Do not run this test on a work issue.
-
-1. Run the same preflight with `--smoke`:
-
-   ```sh
-	python3 linear/linear_preflight.py /srv/cupel/bridge.json --smoke
-   ```
-
-2. Wait for the prompt. The command records the human assignee before the trigger. In Linear, mention `@Cupel` with a benign repository question, or delegate the issue to Cupel. Do not reassign the issue or request implementation. Wait for the acknowledgement.
-3. In a second operator terminal, list recent acknowledged session IDs. Query only the event columns shown here. Do not dump the database.
-
-   ```sh
+```sh
 	sqlite3 -readonly /srv/cupel/state/bridge.sqlite3 \
 		"SELECT session FROM event WHERE action='created' AND acknowledged=1 ORDER BY seq DESC LIMIT 10;"
-   ```
-
-4. Enter the new session UUID at the prompt. The preflight rejects sessions recorded before the baseline or linked to a different issue or app. Check that the session, acknowledgement author, and human assignment all report `observed`. Run a separate fresh trial to verify the other trigger.
-5. Check the webhook delivery logs for HTTP 200 within five seconds. In Linear, check for a visible acknowledgement within ten seconds. Send a follow-up in the same session. Use **Stop** during an active turn and verify that Cupel confirms the stop.
-
-The preflight never sends mutations. The opt-in procedure causes real Linear activity through the normal bridge path. The admin owns scratch cleanup and any installation, visibility, or scope changes. Keep credentials on the bridge host and out of workers.
-
-## Enable draft PRs after the pilot
-
-Use a private pilot repository and a dedicated fork. Require review and keep CI for bot branches unprivileged. Do not run deployment or secret-bearing workflows on unreviewed changes. Give the upstream credential **Pull requests: write** but no **Contents: write** access. Give a separate credential **Contents: write** on the fork only. Protect the fork's default branch as well.
-
-Set `pr_enabled` to `true`, add `github_upstream_token_file` and `github_fork_token_file`, add `fork` to the authorized repository entry, and set `implementation_users` to the list of authorized Linear user UUIDs. Restart the bridge. Delegate the issue, then send `/implement team/code task` as an authorized user in the agent session. The bridge checks delegation again before the first GitHub write. If Linear cannot confirm delegation, the bridge publishes nothing. A read-only session can select a repository with `/repo team/code` and continue the original question.
-
-The worker supplies edits from a disposable checkout. The bridge validates the patch and opens a draft from a generated fork branch. It does not merge or update the upstream branch. The Linear activity lists changed files and the checks the bridge actually ran. Repository tests do not run in this pilot. If a stop or outage occurs during publication, inspect the fork and draft list before retrying. An already completed GitHub write cannot be undone by cancellation.
-
-## Verify without live accounts
-
-Run the preflight tests with synthetic accounts, a local SQLite database, and a fixture GraphQL transport:
-
-```sh
-	python3 -m unittest discover -s linear -p test_linear_agent.py -k PreflightTest -v
 ```
 
-Build `cupel-acp` from `linear/cupel-revision` in a separate Cupel checkout. Then run the tests from the Tresor root:
+Require `observed` for the session, app acknowledgement, and unchanged assignee. Use a separate trial for each trigger. Verify a follow-up and **Stop** in the same session. Use `/repo example/code` to select an allowlisted repository if asked.
+
+## Run a factory shift
+
+Use a private project and an open goal. Workers can read the entire snapshot. Task paths restrict patch output, not reads. Factory reports are moving to status only, with details saved privately under `state`. Before running on live data, verify that your build has this behavior and that pending comments contain only status. Do not share private output or identifiers.
+
+Set `goal_identifier` locally, then generate a starter `factory` section:
 
 ```sh
-	cargo build --locked -p cupel-acp --manifest-path /path/to/cupel/Cargo.toml
-	CUPEL_LINEAR_TEST_ACP=/path/to/cupel/target/debug/cupel-acp \
-		python3 -m unittest discover -s linear -v
+	config=/srv/cupel/bridge.json
+	python3 linear/linear_agent.py "$config" factory setup "$goal_identifier"
+	# After reviewing and installing the generated factory section:
+	python3 linear/linear_agent.py "$config" factory preview
+	python3 linear/linear_agent.py "$config" factory run
 ```
 
-The local test uses the real ACP binary with fixture inference. It does not validate production Docker isolation, install the Linear app, or publish a live GitHub PR. Complete the private workspace smoke test and verify the host's network and filesystem isolation before enabling the pilot.
+Keep only approved `tasks` and replace `.` scopes with specific files or directories before allowing edits. Keep `mode` at `read` initially. Set `workers` and a nonzero `turn_limit`. The turn limit counts cumulative project reservations across restarts, including failed attempts. Restart `serve` after changing the goal or allowlist. Use the Backlog, Todo, In Progress, In Review, and Done states. Only move approved work to Todo. Dispatch skips delegated cards, unfinished prerequisites, and scopes that overlap active work or pending review.
+
+For new work, add acceptance criteria to the goal and configure at least one milestone. Run `factory plan` instead of `factory run`. Review the proposal under `state`; after human approval, run `factory apply "$proposal_filename"` with the printed basename. Review the returned `tasks` mapping before adding it to the config. After interruption, inspect human changes before retrying the same file. A card moved back to unchanged Backlog can look like an interrupted apply.
+
+Set `factory.mode` to `patch` only for approved edits. Inspect the privately saved patch and base revision after independent review. In a clean checkout at that revision run `git apply --check -p2 "$patch_file"` and test in unprivileged CI before accepting. The factory does not publish, merge, or mark issues Done.
+
+Run the following actions with `python3 linear/linear_agent.py "$config" factory`:
+
+- `pause` stops dispatch and signals workers. Let the shift exit before `resume`, then preview again.
+- `flush` retries pending comments without rerunning work. If an issue moved, inspect the queue privately instead of widening access. Flush before changing projects. Use a separate config per project and rerun preflight and setup.
+- After a crash, inspect `preview`, the board, and private artifacts. Run `reconcile "$run_uuid"` after the claim expires. Interrupted In Progress cards return to Backlog; requeue manually after inspection.
+
+Remove `factory` and restart `serve` to disable the reporter. Revoke the private app installation to remove access.
+
+## Enable draft PRs separately
+
+After the pilot, use a private repository and dedicated fork with protected default branches. Give `github_upstream_token_file` pull-request write access without contents write access. Give `github_fork_token_file` contents write access only on the fork. Set `fork` in the allowlist entry, set `implementation_users` to authorized user UUIDs, and enable `pr_enabled` and `review_enabled`. Restart the bridge. The authorized user delegates the issue and sends `/implement example/code task` in the session. The bridge rechecks delegation before publishing. Require human review and unprivileged CI. Do not run deployment or secret-bearing workflows on unreviewed changes. After an interruption inspect the fork and draft list before retrying; Stop cannot undo a write.
