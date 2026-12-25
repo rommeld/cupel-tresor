@@ -5,12 +5,18 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
 
-from linear_agent_worker import ACP, Publisher, Runner, Stopped, WorkerError
+from linear_agent import Store
+from linear_agent_worker import ACP, Runner, Stopped, WorkerError
+from test_factory_publish import FORK, HEAD, UPSTREAM, FixturePublisher
 
 
 MARKER = "SYNTHETIC_REVIEW_MARKER"
@@ -24,13 +30,14 @@ class FixtureWorker:
         self.sessions = []
         self.review_answer = PASS
         self.review_stop = "end_turn"
+        self.reuse_edit_session = False
         self.on_review = lambda: None
 
     @asynccontextmanager
     async def connect(self, checkout, state, edit):
         self.connections.append((checkout, state, edit))
         stdout = asyncio.StreamReader()
-        identifier = str(len(self.connections))
+        identifier = '1' if not edit and self.reuse_edit_session else str(len(self.connections))
 
         def emit(message):
             stdout.feed_data((json.dumps(message) + "\n").encode())
@@ -73,26 +80,32 @@ class FixtureWorker:
         yield ACP(SimpleNamespace(stdin=SimpleNamespace(write=write, drain=drain), stdout=stdout))
 
 
-class FixturePublisher(Publisher):
-    def __init__(self, revision):
-        super().__init__("fixture-upstream", "fixture-fork")
-        self.revision = revision
-        self.writes = []
+def fixture_checks(root, expected):
+    fake = root / 'fixture-docker'
+    fake.write_text(f'#!{sys.executable}\n' + '''
+from pathlib import Path
+import sys
 
-    def api(self, repo, suffix, token, body=None):
-        if body is not None:
-            self.writes.append((suffix, body))
-        match suffix:
-            case "" if repo == "bot/code":
-                return {"fork": True, "private": True, "parent": {"full_name": "team/code"}}
-            case "":
-                return {"private": True, "default_branch": "main"}
-            case "/git/ref/heads/main":
-                return {"object": {"sha": self.revision}}
-            case "/pulls":
-                return {"html_url": "https://github.com/team/code/pull/42"}
-            case _:
-                return {"sha": "fixture-tree", "tree": {"sha": "fixture-base-tree"}}
+args = sys.argv[1:]
+if args[0] == 'rm':
+    sys.exit(0)
+assert args[0] == 'run' and {'--network=none', '--read-only', '--pull=never'} <= set(args)
+mount = args[args.index('--mount') + 1]
+assert mount.endswith(',dst=/repo,readonly')
+checkout = Path(mount.removeprefix('type=bind,src=').split(',')[0])
+with Path(__file__).with_name('checks.log').open('a') as log:
+    log.write(args[-1] + '\\n')
+''' + f'''
+for path, mode, content in {expected!r}:
+    file = checkout / path
+    if content is None:
+        assert not file.exists()
+    else:
+        assert file.read_bytes() == content and file.stat().st_mode & 0o777 == int(mode, 8) & 0o777
+sys.exit({{'fail': 1, 'unavailable': 125}}.get(args[-1], 0))
+''')
+    fake.chmod(0o700)
+    return fake, dict(image='sha256:' + 'a' * 64, commands=[['fixture-check', 'pass']], timeout=3)
 
 
 class ReviewTest(unittest.IsolatedAsyncioTestCase):
@@ -106,21 +119,27 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
             subprocess.run(["git", "-C", str(source), "-c", "user.name=Fixture",
                 "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
                 "-c", f"core.hooksPath={os.devnull}", *args], check=True, capture_output=True)
-        self.repos = {"team/code": {"mirror": source / ".git", "branch": "main",
-                                  "github": "team/code", "fork": "bot/code"}}
+        fake, settings = fixture_checks(self.root, [('README.md', '100755', b'green\n'),
+                                                   ('new.bin', '100644', b'\xff\0'), ('old.txt', '100644', None)])
+        self.enterContext(patch('factory_verify.DOCKER', str(fake)))
+        self.repos = {UPSTREAM: {"mirror": source / ".git", "branch": "main",
+                                "github": UPSTREAM, "fork": FORK, "verify": settings}}
         self.worker = FixtureWorker()
         self.runner = Runner(self.root, self.worker, self.repos, review=True)
-        self.revision = self.runner.revision(self.repos["team/code"])
+        self.revision = self.runner.revision(self.repos[UPSTREAM])
         self.publisher = self.runner.publisher = FixturePublisher(self.revision)
-        self.event = {"key": "event", "text": "Update the color"}
+        self.publisher.original = [dict(path=p, mode='100644', type='blob', sha='5' * 40)
+                                   for p in ('README.md', 'old.txt')]
+        self.store = Store(self.root / 'state.db')
+        self.workspace, self.issue = str(uuid4()), str(uuid4())
 
     async def run_implement(self, authorize, cancelled=lambda: False):
-        return await self.runner.run(self.event, "team/code", self.revision, "previous-session",
-                                     lambda _: self.fail("Remembered an implementation session"),
-                                     cancelled, authorize_publish=authorize)
+        event = {"key": str(uuid4()), "text": "Update the color"}
+        return await self.runner.implement(event, UPSTREAM, self.revision, cancelled, store=self.store,
+                                           workspace=self.workspace, issue=self.issue, authorize=authorize)
 
     async def test_propose_reviews_exact_entries_without_publishing(self):
-        entries, review = await self.runner.propose(self.event, "team/code", self.revision, lambda: False)
+        entries, review = await self.runner.propose({"text": "Update the color"}, UPSTREAM, self.revision, lambda: False)
         self.assertEqual(entries, [("README.md", "100755", b"green\n"),
                                    ("new.bin", "100644", b"\xff\0"), ("old.txt", "100644", None)])
         self.assertEqual(self.worker.manifest, [
@@ -147,21 +166,25 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
 
         def authorize():
             self.assertTrue(delegated)
-            self.assertEqual(self.publisher.writes, [])
-            checked.append(True)
+            self.assertEqual((self.root / 'checks.log').read_text(), 'pass\n')
+            checked.append([route for _, route, _ in self.publisher.writes])
+            return True
 
         self.worker.on_review = reviewed
+        self.runner.review = False
         answer, url = await self.run_implement(authorize)
-        self.assertEqual(checked, [True])
+        self.assertEqual(checked[0], [])
+        self.assertEqual(checked[1][-1], '/git/commits')
+        self.assertEqual(checked[2][-1], '/git/refs')
         self.assertIn(url, answer)
-        route, draft = self.publisher.writes[-1]
+        _, route, draft = self.publisher.writes[-1]
         self.assertEqual(route, "/pulls")
         self.assertTrue(draft["draft"])
-        for handoff in (answer, draft["body"]):
+        for handoff in (answer, repr(draft)):
             for private in (MARKER, "README.md", "old.txt", "new.bin"):
                 self.assertNotIn(private, handoff)
-            for metadata in (self.revision, "Changed files: 3", "Independent review: PASS"):
-                self.assertIn(metadata, handoff)
+        for metadata in (self.revision, HEAD, "Verification: review and required checks passed.", "Isolated checks passed: 1"):
+            self.assertIn(metadata, answer)
 
     async def test_review_fails_closed_before_authorization_or_writes(self):
         for answer, stop in (("Looks good", "end_turn"), ("VERDICT: PASS", "end_turn"),
@@ -188,12 +211,43 @@ class ReviewTest(unittest.IsolatedAsyncioTestCase):
         def revoked():
             raise WorkerError("delegation revoked")
 
-        with self.assertRaisesRegex(WorkerError, "delegation revoked"):
+        with self.assertRaisesRegex(WorkerError, "authorization"):
             await self.run_implement(revoked)
         self.assertEqual(self.publisher.writes, [])
 
-    async def test_default_does_not_run_review(self):
-        self.runner = Runner(self.root, self.worker, self.repos, self.publisher)
-        answer, _ = await self.run_implement(lambda: None)
-        self.assertEqual(self.worker.sessions, ["1"])
-        self.assertIn("Independent review: not run", answer)
+    async def test_missing_verification_policy_never_publishes(self):
+        settings = self.repos[UPSTREAM]['verify']
+        for invalid in (None, dict(settings, commands=[])):
+            with self.subTest(settings=invalid):
+                self.repos[UPSTREAM]['verify'] = invalid
+                with self.assertRaisesRegex(WorkerError, 'Configure isolated checks'):
+                    await self.run_implement(lambda: True)
+        self.assertEqual(self.worker.connections, [])
+        self.assertEqual(self.publisher.writes, [])
+
+    async def test_reviewer_cannot_reuse_the_edit_session(self):
+        self.worker.reuse_edit_session = True
+        with self.assertRaisesRegex(WorkerError, 'reused the implementation session'):
+            await self.run_implement(lambda: True)
+        self.assertEqual(self.publisher.writes, [])
+
+    async def test_failed_or_unavailable_checks_leave_later_checks_skipped_and_no_draft(self):
+        for action, status in (('fail', 1), ('unavailable', 125)):
+            with self.subTest(action=action):
+                log = self.root / 'checks.log'
+                log.unlink(missing_ok=True)
+                self.repos[UPSTREAM]['verify']['commands'] = [['fixture-check', action], ['fixture-check', 'later']]
+                with self.assertRaisesRegex(WorkerError, f'exit {status}'):
+                    await self.run_implement(lambda: self.fail('Authorized without checks'))
+                self.assertEqual(log.read_text().splitlines(), [action])
+                self.assertEqual(self.publisher.writes, [])
+
+    async def test_changed_check_policy_cannot_publish_stale_evidence(self):
+        def change_policy():
+            self.repos[UPSTREAM]['verify']['commands'] = [['fixture-check', 'later']]
+
+        self.worker.on_review = change_policy
+        with self.assertRaisesRegex(WorkerError, 'authorization could not be confirmed'):
+            await self.run_implement(lambda: self.fail('Authorized with stale checks'))
+        self.assertEqual((self.root / 'checks.log').read_text(), 'pass\n')
+        self.assertEqual(self.publisher.writes, [])

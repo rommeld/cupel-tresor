@@ -19,9 +19,9 @@ ARTIFACT = 'artifact-verified'
 
 
 class FixturePublisher(Publisher):
-    def __init__(self):
+    def __init__(self, revision=None):
         super().__init__('fixture-upstream', 'fixture-fork')
-        self.base = BASE
+        self.base = self.base_commit = revision or BASE
         self.writes = []
         self.events = []
         self.blobs = {}
@@ -49,8 +49,8 @@ class FixturePublisher(Publisher):
             case ('pilot/source', '/git/ref/heads/main'):
                 self.events.append('base')
                 return {'object': {'sha': self.base}}
-            case ('pilot/source', value) if value == f'/git/commits/{BASE}':
-                return {'sha': BASE, 'tree': {'sha': ORIGINAL}}
+            case ('pilot/source', value) if value == f'/git/commits/{self.base_commit}':
+                return {'sha': self.base_commit, 'tree': {'sha': ORIGINAL}}
             case ('pilot/source', value) if value == f'/git/trees/{ORIGINAL}?recursive=1':
                 return {'sha': ORIGINAL, 'truncated': False, 'tree': self.original}
             case ('pilot-fork/source', '/git/blobs'):
@@ -155,7 +155,8 @@ class PromotionTest(unittest.TestCase):
         self.assertEqual(self.publisher.ref[1], HEAD)
         self.assertIs(self.publisher.pr['draft'], True)
         self.assertEqual(self.board.comments, [(
-            self.board.issue, f'Draft PR: {URL}\nExact head: `{HEAD}`\nVerification: review and required checks passed.',
+            self.board.issue, f'Draft PR: {URL}\nBase revision: `{BASE}`\nExact head: `{HEAD}`\n'
+            'Verification: review and required checks passed.',
             f'status:project:{self.board.issue}:run:promotion')])
         self.assertEqual(uncertain(self.store, self.board.project), set())
         self.assertEqual(self.board.state, 'In Review')

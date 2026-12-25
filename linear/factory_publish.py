@@ -74,14 +74,35 @@ def recover_notices(store, board, project):
             deliver_notices(store, board, project)
 
 
+def verified_status(revision, head):
+    return f'Base revision: `{revision}`\nExact head: `{head}`\nVerification: review and required checks passed.'
+
+
+def publish_implementation(store, publisher, root, repo_name, repo, workspace, issue, run, expected, settings,
+                           cancelled, authorize):
+    from factory_verify import load
+
+    with publication_lock(store) as locked:
+        require(locked, 'Another promotion is in progress. Inspect its result before proceeding.')
+        schema(store)
+        verified = load(root, run, workspace, issue, repo_name, settings)
+        require(verified == expected, 'The verified artifact does not match the reviewed change.')
+        revision, changes, artifact = verified
+        url, head = _promote(store, None, publisher, repo, workspace, issue, run, revision, changes, artifact,
+                             cancelled, authorize)
+        return (f'Draft PR: {url}\n{verified_status(revision, head)}\n'
+                f'Isolated checks passed: {len(settings["commands"])}. CI: unknown.', url)
+
+
 def promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id, cancelled, authorize):
     require(board.project == project, 'The promotion project does not match the board.')
     with publication_lock(store) as locked:
         require(locked, 'Another promotion is in progress. Inspect its result before proceeding.')
         schema(store)
         try:
-            return _promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id,
-                            cancelled, authorize)
+            url, _ = _promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id,
+                              cancelled, authorize)
+            return url
         finally:
             with suppress(Exception):
                 deliver_notices(store, board, project, issue)
@@ -99,8 +120,9 @@ def _promote(store, board, publisher, repo, project, issue, run, revision, chang
 
     def review():
         stop()
-        card = board.read().get(issue)
-        require(card and card['state'] == 'In Review', 'Promotion requires an issue In Review.')
+        if board is not None:
+            card = board.read().get(issue)
+            require(card and card['state'] == 'In Review', 'Promotion requires an issue In Review.')
 
     def api(target, path, body=None):
         nonlocal attempted
@@ -167,7 +189,7 @@ def _promote(store, board, publisher, repo, project, issue, run, revision, chang
     stop()
     require(re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', artifact_id), 'Expected an opaque artifact identifier.')
     require(upstream.casefold() != fork.casefold(), 'Promotion requires a separate private fork.')
-    require(issue not in uncertain(store, project),
+    require(not store.one('SELECT 1 FROM factory_promotion WHERE issue=? AND complete=0', issue),
             'Unresolved promotion. Inspect the stored fork ref and draft before proceeding.')
     prior = store.one('SELECT * FROM factory_promotion WHERE run=? OR artifact_id=?', run, artifact_id)
     if prior:
@@ -177,7 +199,7 @@ def _promote(store, board, publisher, repo, project, issue, run, revision, chang
         confirm_commit(prior['head'], prior['tree'])
         confirm_draft(prior['url'], prior['head'])
         gate()
-        return prior['url']
+        return prior['url'], prior['head']
 
     info = api(fork, '')
     require(info['fork'] is True and info['private'] is True and
@@ -223,13 +245,14 @@ def _promote(store, board, publisher, repo, project, issue, run, revision, chang
         confirm_draft(url, head, record=True)
         gate()
         stop()
-        try:
-            board.comment(issue, f'Draft PR: {url}\nExact head: `{head}`\nVerification: review and required checks passed.',
-                          f'status:{project}:{issue}:{run}:promotion')
-        except Exception:
-            raise WorkerError('Linear did not confirm the promotion comment.') from None
+        if board is not None:
+            try:
+                board.comment(issue, f'Draft PR: {url}\n{verified_status(revision, head)}',
+                              f'status:{project}:{issue}:{run}:promotion')
+            except Exception:
+                raise WorkerError('Linear did not confirm the promotion comment.') from None
         store.save('UPDATE factory_promotion SET complete=1 WHERE run=?', run)
-        return url
+        return url, head
     except Stopped:
         raise
     except WorkerError:

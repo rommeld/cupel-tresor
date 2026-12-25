@@ -1,7 +1,6 @@
 """Tresor's isolated ACP transport and draft PR publisher."""
 
 import asyncio
-import base64
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
@@ -229,12 +228,6 @@ class ReviewResult:
         return "Independent review: PASS"
 
 
-def handoff(revision, count, reviewed):
-    verdict = "PASS" if reviewed else "not run"
-    return (f"Base revision: `{revision}`\nChanged files: {count}\n"
-            f"Independent review: {verdict}\nCI: unknown.")
-
-
 class Publisher:
     def __init__(self, upstream_token, fork_token):
         self.upstream_token, self.fork_token = upstream_token, fork_token
@@ -245,53 +238,6 @@ class Publisher:
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "Content-Type": "application/json", "User-Agent": "Cupel-Linear"})
-
-    def publish(self, repo, revision, entries, cancelled, authorize, *, reviewed=False):
-        upstream, fork, branch = repo["github"], repo["fork"], repo["branch"]
-        authorized = False
-
-        def call(target, endpoint, token, body=None):
-            nonlocal authorized
-            if cancelled():
-                raise Stopped
-            if body is not None and not authorized:
-                authorize()
-                if cancelled():
-                    raise Stopped
-                authorized = True
-            return self.api(target, endpoint, token, body)
-
-        info = call(fork, "", self.fork_token)
-        if (fork.casefold() == upstream.casefold() or not info.get("fork") or not info.get("private") or
-                info.get("parent", {}).get("full_name", "").casefold() != upstream.casefold()):
-            raise WorkerError("Publishing requires a private fork of the allowlisted repository.")
-        up = call(upstream, "", self.upstream_token)
-        if not up.get("private") or up["default_branch"] != branch:
-            raise WorkerError("The configured base must be the default branch of a private repository.")
-        base = call(upstream, f"/git/ref/heads/{branch}", self.upstream_token)
-        if base["object"]["sha"] != revision:
-            raise WorkerError("The operator's mirror is behind the GitHub default branch. Refresh it and retry.")
-        head = f"cupel-linear/{uuid.uuid4().hex}"
-        commit = call(upstream, f"/git/commits/{revision}", self.upstream_token)
-        tree = []
-        for path, mode, content in entries:
-            blob = None if content is None else call(fork, "/git/blobs", self.fork_token, {
-                "content": base64.b64encode(content).decode(), "encoding": "base64",
-            })["sha"]
-            tree.append({"path": path, "mode": mode, "type": "blob", "sha": blob})
-        tree = call(fork, "/git/trees", self.fork_token, {"base_tree": commit["tree"]["sha"], "tree": tree})
-        commit = call(fork, "/git/commits", self.fork_token, {"message": "Implement delegated Linear work",
-            "parents": [revision], "tree": tree["sha"]})
-        call(fork, "/git/refs", self.fork_token, {"ref": f"refs/heads/{head}", "sha": commit["sha"]})
-        pr = call(upstream, "/pulls", self.upstream_token, {
-            "title": "Cupel: delegated Linear implementation", "head": f"{fork.split('/')[0]}:{head}",
-            "head_repo": fork.split('/')[1], "base": branch, "draft": True, "maintainer_can_modify": False,
-            "body": handoff(revision, len(entries), reviewed),
-        })
-        url = pr["html_url"]
-        if not re.fullmatch(rf"https://github\.com/{re.escape(upstream)}/pull/[1-9][0-9]*", url, re.I):
-            raise WorkerError("GitHub returned an unexpected pull request URL.")
-        return url
 
 
 class Runner:
@@ -325,7 +271,7 @@ class Runner:
                     raise Stopped
                 return await acp.turn(session, text, cancelled, **options)
 
-    async def propose(self, event, repo_name, revision, cancelled, *, progress=None):
+    async def propose(self, event, repo_name, revision, cancelled, *, progress=None, required_review=False):
         """Return change tuples and a local ReviewResult (None if disabled); never publish."""
         mirror = self.repos[repo_name]["mirror"]
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
@@ -337,7 +283,8 @@ class Runner:
             await asyncio.to_thread(snapshot, mirror, revision, checkout)
             await asyncio.to_thread(snapshot, mirror, revision, original)
             state = self.root / "transcripts" / event["key"] if "key" in event else root / "edit-state"
-            await self._turn(checkout, state, event["text"], cancelled, edit=True)
+            editor = []
+            await self._turn(checkout, state, event["text"], cancelled, edit=True, remember=editor.append)
             if cancelled():
                 raise Stopped
             changes = await asyncio.to_thread(changes_between, original, checkout)
@@ -346,7 +293,7 @@ class Runner:
             if any(path.encode() in tracked and not (original / path).is_file() for path, _, _ in changes):
                 raise WorkerError("The patch targets a file omitted from the repository snapshot.")
             result = None
-            if self.review and not cancelled():
+            if self.review or required_review:
                 if progress:
                     await progress('Checking the proposed patch in an independent read-only session.')
                 await asyncio.to_thread(review_inputs, review, changes)
@@ -361,7 +308,13 @@ class Runner:
                     "followed by concise, specific findings from the patch.\n"
                     f"Task (quoted): {json.dumps(event['text'])}"
                 )
-                review_text = await self._turn(review, root / "review-state", prompt, cancelled, untruncated=True)
+
+                def independent(session):
+                    if not session or not editor or not editor[0] or session == editor[0]:
+                        raise WorkerError("The reviewer reused the implementation session or its identity was unavailable.")
+
+                review_text = await self._turn(review, root / "review-state", prompt, cancelled,
+                                               remember=independent, untruncated=True)
                 verdict, _, evidence = review_text.partition("\n")
                 if verdict == "VERDICT: REJECT":
                     raise WorkerError("The independent review rejected the proposed changes.")
@@ -374,15 +327,33 @@ class Runner:
                 raise Stopped
             return changes, result
 
-    async def run(self, event, repo_name, revision, session, remember, cancelled, *, authorize_publish=None):
+    async def implement(self, event, repo_name, revision, cancelled, *, store, workspace, issue, authorize):
+        from factory_publish import publish_implementation
+        from factory_verify import policy, verify
+
         repo = self.repos[repo_name]
-        if authorize_publish is not None:
-            changes, review = await self.propose(event, repo_name, revision, cancelled)
-            reviewed = review is not None
-            options = {"reviewed": True} if reviewed else {}
-            url = await asyncio.to_thread(self.publisher.publish, repo, revision, changes, cancelled,
-                                          authorize_publish, **options)
-            return f"Draft PR: {url}\n\n{handoff(revision, len(changes), reviewed)}", url
+        if not self.publisher or not repo.get('fork'):
+            raise WorkerError('Draft publication is disabled.')
+        try:
+            settings = policy(repo.get('verify'))
+        except WorkerError:
+            raise WorkerError('Configure isolated checks for this repository before requesting a draft.') from None
+        run = str(uuid.UUID(event['key']))
+        changes, review = await self.propose(event, repo_name, revision, cancelled, required_review=True)
+        artifact = await asyncio.to_thread(verify, self.root, run, workspace, issue, repo_name, repo,
+                                           revision, changes, review, settings, cancelled)
+
+        def recheck():
+            if policy(repo.get('verify')) != settings or self.revision(repo) != revision:
+                raise WorkerError('The verified base or check policy changed.')
+            return authorize()
+
+        return await asyncio.to_thread(publish_implementation, store, self.publisher, self.root, repo_name, repo,
+                                       workspace, issue, run, (revision, changes, artifact), settings,
+                                       cancelled, recheck)
+
+    async def run(self, event, repo_name, revision, session, remember, cancelled):
+        repo = self.repos[repo_name]
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             checkout = Path(tmp) / "repo"
             checkout.mkdir()
