@@ -83,7 +83,7 @@ class FloorTerminalTest(unittest.TestCase):
         self.assertFalse(list((self.state / 'worktrees').glob('*')))
 
     @contextmanager
-    def terminal(self, *args, guard_state=False):
+    def terminal(self, *args, guard_state=False, private=()):
         try:
             master, slave = pty.openpty()
         except OSError as error:
@@ -134,6 +134,8 @@ class FloorTerminalTest(unittest.TestCase):
             self.assertEqual(restored, settings)
             self.assertTrue(output.isascii())
             self.assertNotIn(PRIVATE.encode(), ANSI.sub(b'', output))
+            for value in private:
+                self.assertNotIn(value, ANSI.sub(b'', output))
         finally:
             os.close(slave)
             os.close(master)
@@ -179,6 +181,41 @@ class FloorTerminalTest(unittest.TestCase):
             until(rb'CUPEL TRESOR')
             until(rb'\bDEMO\b')
             key(b'q')
+        self.assert_idle(before)
+
+    def test_terminal_crew_reads_only_local_and_renders_normalized_refresh(self):
+        before = self.queue()
+        block = 'block:00000000-0000-0000-0000-000000000001'
+        label = 'Ada-fixture-raw-label'
+        metadata = 'Fixture raw Rex metadata'
+        rex = self.repo / 'bin' / 'rex'
+        rex.write_text(f'''#!/bin/sh
+: > "$HOME/rex-called"
+case "$*" in
+  '--autostart=false --timeout 400ms block ls --short=false --json')
+    printf '%s\\n' '{{"blocks":[{{"block_id":"{block}","label":"{label}"}}]}}' ;;
+  '--autostart=false --timeout 400ms block call -b {block} program_status')
+    state=working
+    [ ! -f "$HOME/rex-waiting" ] || state=blocked
+    printf '{{"records":[{{"app":"cupel","state":"%s","updated_at":"2025-01-01T00:00:00Z","msg":"{metadata}"}}]}}\\n' "$state" ;;
+  *) exit 1 ;;
+esac
+''')
+        rex.chmod(0o700)
+        forbidden = tuple(value.encode() for value in (block, label, metadata))
+        with self.terminal('--demo', '--crew', guard_state=True, private=forbidden) as (until, key):
+            until(rb'DEMO CREW / SIMULATED')
+            key(b'q')
+        self.assertFalse((self.repo / 'rex-called').exists())
+
+        with self.terminal('--crew', private=forbidden) as (until, key):
+            until(rb'REX CREW / LIVE')
+            until(rb'\bAda\b')
+            until(rb'\bWORK\b')
+            (self.repo / 'rex-waiting').touch()
+            until(rb'\bWAITING\b')
+            key(b'q')
+        self.assertTrue((self.repo / 'rex-called').exists())
         self.assert_idle(before)
 
     def test_non_tty_stays_read_only(self):
