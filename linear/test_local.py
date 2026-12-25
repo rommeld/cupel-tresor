@@ -1,7 +1,10 @@
 """Offline integration coverage for the trusted local CLI."""
 
+from contextlib import closing
+import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,6 +38,7 @@ class LocalTest(unittest.TestCase):
         fake = bin_dir / 'cupel'
         fake.write_text(f'#!{sys.executable}\n' + textwrap.dedent('''\
             import json
+            import os
             from pathlib import Path
             import subprocess
             import sys
@@ -61,14 +65,18 @@ class LocalTest(unittest.TestCase):
                         sys.exit('second worker never started')
                     time.sleep(0.01)
 
-            Path(f'{name}.txt').write_text(f'updated {name}\\n')
+            if name == 'gamma' and (reason := os.environ.get('FIXTURE_BLOCKED_REASON')):
+                (root / 'blocked-prompt').write_text(prompt)
+                outcome = dict(version=1, outcome='blocked', reason=reason)
+            else:
+                Path(f'{name}.txt').write_text(f'updated {name}\\n')
+                outcome = dict(version=1, outcome='completed', evidence=f'Updated {name}')
             marker.write_text(name)
             print('cupel - fixture (fixture)')
             print(f"tools: read, grep, apply_patch, bash, jobs | cwd: {cwd} | 'exit' to quit\\n")
             print(f'\\n[read {name}.txt]')
             chatter = json.dumps({'unrelated': 'tool output'})
             print(chatter)
-            answer = json.dumps(dict(version=1, outcome='completed', evidence=f'Updated {name}'))
             with trajectory.open('x') as file:
                 json.dump(dict(schema_version='ATIF-v1.7', session_id=cwd.name,
                                agent=dict(name='cupel', version='fixture', model_name='fixture'), steps=[
@@ -76,7 +84,7 @@ class LocalTest(unittest.TestCase):
                     dict(step_id=2, source='agent', message='',
                          tool_calls=[dict(tool_call_id='read', function_name='read', arguments=dict(path=f'{name}.txt'))],
                          observation=dict(results=[dict(source_call_id='read', content=chatter)])),
-                    dict(step_id=3, source='agent', message=answer),
+                    dict(step_id=3, source='agent', message=json.dumps(outcome)),
                 ]), file)
             '''))
         fake.chmod(0o700)
@@ -126,3 +134,25 @@ class LocalTest(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD'), head)
         self.assertEqual(self.git('symbolic-ref', '--short', 'HEAD'), 'main')
         self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '')
+
+    def test_blocked_worker_prompt_and_private_handoff(self):
+        reason = 'Fixture needs an operator decision.'
+        self.env['FIXTURE_BLOCKED_REASON'] = reason
+        self.local('add', 'Fixture Blocked', '--path', 'gamma.txt')
+        self.local('add', 'Fixture Dependent', '--path', 'alpha.txt', '--after', 'LOCAL-1')
+        run = self.local('run', '--trust-local', '--turn-limit', '1').stdout
+
+        marker, = self.calls.iterdir()
+        self.assertEqual(marker.read_text(), 'gamma')
+        status = self.local('status').stdout
+        self.assertRegex(status, r'(?m)^LOCAL-1\b[^\n]*\bBacklog\b')
+        self.assertNotIn(reason, run + status)
+        handoff = self.state / f'{marker.name}.txt'
+        self.assertEqual(json.loads(handoff.read_text()), dict(version=1, outcome='blocked', reason=reason))
+        self.assertEqual(handoff.stat().st_mode & 0o077, 0)
+        with closing(sqlite3.connect((self.state / 'local.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+            blockers, = db.execute('SELECT blockers FROM local_issue WHERE number=1').fetchone()
+        self.assertEqual(json.loads(blockers), [])
+        prompt = (self.calls.parent / 'blocked-prompt').read_text().lower()
+        self.assertTrue('blocked: include reason' in prompt, 'Worker prompt must request a blocked reason')
+        self.assertFalse('optionally include peer' in prompt, 'Worker prompt still offers a peer option')
