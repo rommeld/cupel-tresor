@@ -1,8 +1,14 @@
 import base64
+from contextlib import contextmanager, suppress
+import fcntl
 import hashlib
+from pathlib import Path
 import re
 
 from linear_agent_worker import Stopped, WorkerError
+
+
+INSPECTION = 'Publication needs inspection. Check the recorded fork ref and draft before any further promotion.'
 
 
 def require(condition, message):
@@ -15,7 +21,73 @@ def object_id(value):
     return value
 
 
+@contextmanager
+def publication_lock(store):
+    with Path(str(store.path) + '.promotion.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def schema(store):
+    with store.db() as db:
+        db.execute('''CREATE TABLE IF NOT EXISTS factory_promotion (
+            project TEXT NOT NULL, issue TEXT NOT NULL, run TEXT PRIMARY KEY NOT NULL,
+            artifact_id TEXT NOT NULL UNIQUE, upstream TEXT NOT NULL, fork TEXT NOT NULL,
+            branch TEXT NOT NULL, revision TEXT NOT NULL, ref TEXT NOT NULL,
+            head TEXT, tree TEXT, url TEXT, complete INTEGER NOT NULL DEFAULT 0,
+            notified INTEGER NOT NULL DEFAULT 0)''')
+        if 'notified' not in {row['name'] for row in db.execute('PRAGMA table_info(factory_promotion)')}:
+            db.execute('ALTER TABLE factory_promotion ADD COLUMN notified INTEGER NOT NULL DEFAULT 0')
+
+
+def uncertain(store, project):
+    with store.db() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factory_promotion'").fetchone():
+            return set()
+        return {row['issue'] for row in db.execute(
+            'SELECT issue FROM factory_promotion WHERE project=? AND complete=0', (project,))}
+
+
+def deliver_notices(store, board, project, issue=None):
+    with store.db() as db:
+        rows = db.execute('''SELECT issue, run FROM factory_promotion WHERE project=?
+                             AND complete=0 AND notified=0 AND (? IS NULL OR issue=?)''',
+                          (project, issue, issue)).fetchall()
+    for row in rows:
+        target, run = row['issue'], row['run']
+        with suppress(Exception):
+            board.comment(target, INSPECTION, f'status:{project}:{target}:{run}:inspection')
+            store.save('UPDATE factory_promotion SET notified=1 WHERE project=? AND run=?', project, run)
+
+
+def recover_notices(store, board, project):
+    require(board.project == project, 'The promotion project does not match the board.')
+    if not uncertain(store, project):
+        return
+    with publication_lock(store) as locked:
+        if locked:
+            schema(store)
+            deliver_notices(store, board, project)
+
+
 def promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id, cancelled, authorize):
+    require(board.project == project, 'The promotion project does not match the board.')
+    with publication_lock(store) as locked:
+        require(locked, 'Another promotion is in progress. Inspect its result before proceeding.')
+        schema(store)
+        try:
+            return _promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id,
+                            cancelled, authorize)
+        finally:
+            with suppress(Exception):
+                deliver_notices(store, board, project, issue)
+
+
+def _promote(store, board, publisher, repo, project, issue, run, revision, changes, artifact_id, cancelled, authorize):
     upstream, fork, branch = (repo[key] for key in ('github', 'fork', 'branch'))
     binding = (project, issue, run, artifact_id, upstream, fork, branch, revision)
     ref = 'cupel-factory/' + hashlib.sha256(run.encode()).hexdigest()
@@ -45,6 +117,35 @@ def promote(store, board, publisher, repo, project, issue, run, revision, change
         require(api(upstream, f'/git/ref/heads/{branch}')['object']['sha'] == revision,
                 'The default branch no longer matches the artifact base.')
 
+    def gate():
+        review()
+        base()
+        try:
+            require(authorize() is True, 'Promotion authorization was denied.')
+        except Stopped:
+            raise
+        except Exception:
+            raise WorkerError('Promotion authorization could not be confirmed.') from None
+        base()
+
+    def confirm_commit(head, tree):
+        commit = api(fork, f'/git/commits/{head}')
+        require(commit['sha'] == head and commit['tree']['sha'] == tree and
+                [parent['sha'] for parent in commit['parents']] == [revision], 'GitHub commit differs from the artifact.')
+
+    def confirm_draft(url, head, *, record=False):
+        match = re.fullmatch(rf'https://github\.com/{re.escape(upstream)}/pull/([1-9][0-9]*)', url, re.I)
+        require(match, 'GitHub did not return the expected draft URL.')
+        if record:
+            store.save('UPDATE factory_promotion SET url=? WHERE run=?', url, run)
+        pr = api(upstream, f'/pulls/{match[1]}')
+        require(pr['html_url'] == url and pr['draft'] is True and pr['state'] == 'open' and
+                pr['head']['sha'] == head and pr['head']['ref'] == ref and
+                pr['head']['repo']['full_name'].casefold() == fork.casefold() and
+                pr['base']['sha'] == revision and pr['base']['ref'] == branch and
+                pr['base']['repo']['full_name'].casefold() == upstream.casefold(),
+                'The draft does not match the artifact head and base.')
+
     def tree_entries(target, sha):
         data = api(target, f'/git/trees/{sha}?recursive=1')
         require(data['sha'] == sha and data['truncated'] is False, 'GitHub did not return a complete tree.')
@@ -64,20 +165,18 @@ def promote(store, board, publisher, repo, project, issue, run, revision, change
         return result
 
     stop()
-    require(board.project == project, 'The promotion project does not match the board.')
     require(re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', artifact_id), 'Expected an opaque artifact identifier.')
     require(upstream.casefold() != fork.casefold(), 'Promotion requires a separate private fork.')
-    store.save('''CREATE TABLE IF NOT EXISTS factory_promotion (
-        project TEXT NOT NULL, issue TEXT NOT NULL, run TEXT PRIMARY KEY NOT NULL,
-        artifact_id TEXT NOT NULL UNIQUE, upstream TEXT NOT NULL, fork TEXT NOT NULL,
-        branch TEXT NOT NULL, revision TEXT NOT NULL, ref TEXT NOT NULL,
-        head TEXT, tree TEXT, url TEXT, complete INTEGER NOT NULL DEFAULT 0)''')
+    require(issue not in uncertain(store, project),
+            'Unresolved promotion. Inspect the stored fork ref and draft before proceeding.')
     prior = store.one('SELECT * FROM factory_promotion WHERE run=? OR artifact_id=?', run, artifact_id)
     if prior:
         require(tuple(prior[key] for key in ('project', 'issue', 'run', 'artifact_id', 'upstream', 'fork', 'branch',
                                             'revision')) == binding, 'The run or artifact is already bound to another promotion.')
-        require(prior['complete'], 'Unresolved promotion. Inspect the stored fork ref and draft before proceeding.')
-        review()
+        gate()
+        confirm_commit(prior['head'], prior['tree'])
+        confirm_draft(prior['url'], prior['head'])
+        gate()
         return prior['url']
 
     info = api(fork, '')
@@ -95,15 +194,7 @@ def promote(store, board, publisher, repo, project, issue, run, revision, change
                           VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING''', *binding, ref) == 1,
             'The run or artifact already has a promotion. Inspect it before proceeding.')
     try:
-        review()
-        base()
-        try:
-            require(authorize() is not False, 'Promotion authorization was denied.')
-        except Stopped:
-            raise
-        except Exception:
-            raise WorkerError('Promotion authorization could not be confirmed.') from None
-
+        gate()
         entries = []
         for path, mode, content in changes:
             sha = None
@@ -119,33 +210,21 @@ def promote(store, board, publisher, repo, project, issue, run, revision, change
         require(tree_entries(fork, tree) == expected, 'GitHub tree differs from the exact artifact.')
         head = object_id(api(fork, '/git/commits', {'message': 'Promote reviewed Cupel artifact', 'parents': [revision],
                                                    'tree': tree})['sha'])
-        commit = api(fork, f'/git/commits/{head}')
-        require(commit['sha'] == head and commit['tree']['sha'] == tree and
-                [parent['sha'] for parent in commit['parents']] == [revision], 'GitHub commit differs from the artifact.')
+        confirm_commit(head, tree)
         store.save('UPDATE factory_promotion SET head=?, tree=? WHERE run=?', head, tree, run)
-        base()
+        gate()
         api(fork, '/git/refs', {'ref': f'refs/heads/{ref}', 'sha': head})
+        gate()
         require(api(fork, f'/git/ref/heads/{ref}')['object']['sha'] == head, 'The new fork ref does not match the artifact.')
-        review()
-        base()
         pr = api(upstream, '/pulls', {'title': 'Cupel: promote reviewed artifact', 'draft': True, 'base': branch,
                                      'head': f'{fork.split("/")[0]}:{ref}', 'head_repo': fork.split('/')[1],
                                      'maintainer_can_modify': False})
         url = pr['html_url']
-        match = re.fullmatch(rf'https://github\.com/{re.escape(upstream)}/pull/([1-9][0-9]*)', url, re.I)
-        require(match, 'GitHub did not return the expected draft URL.')
-        store.save('UPDATE factory_promotion SET url=? WHERE run=?', url, run)
-        pr = api(upstream, f'/pulls/{match[1]}')
-        require(pr['html_url'] == url and pr['draft'] is True and pr['state'] == 'open' and
-                pr['head']['sha'] == head and pr['head']['ref'] == ref and
-                pr['head']['repo']['full_name'].casefold() == fork.casefold() and
-                pr['base']['sha'] == revision and pr['base']['ref'] == branch and
-                pr['base']['repo']['full_name'].casefold() == upstream.casefold(),
-                'The draft does not match the artifact head and base.')
-        review()
+        confirm_draft(url, head, record=True)
+        gate()
         stop()
         try:
-            board.comment(issue, f'Draft PR: {url}\nArtifact: `{artifact_id}`\nExact head: `{head}`',
+            board.comment(issue, f'Draft PR: {url}\nExact head: `{head}`\nVerification: review and required checks passed.',
                           f'status:{project}:{issue}:{run}:promotion')
         except Exception:
             raise WorkerError('Linear did not confirm the promotion comment.') from None

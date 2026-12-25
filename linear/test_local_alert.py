@@ -1,6 +1,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -27,16 +28,13 @@ class LocalAlertTest(unittest.TestCase):
 
             await watch(shift, stop, sleep=tick)
 
-        root = Path('.')
+        root = Path(self.enterContext(TemporaryDirectory()))
         modules = {
             'local_board': SimpleNamespace(LocalBoard=lambda *_: SimpleNamespace(goal='fixture-goal')),
             'local_runner': SimpleNamespace(LocalRunner=lambda *_: SimpleNamespace(repos={}, revision=None)),
         }
-        store = SimpleNamespace(save=lambda *_: None)
         with (patch.dict('sys.modules', modules),
-              patch.multiple(local, checkout=lambda _: (root, root), private_root=lambda _: root,
-                             Store=lambda _: store, Claims=lambda store, project: SimpleNamespace(
-                                 store=store, project=project)),
+              patch.multiple(local, checkout=lambda _: (root, root), private_root=lambda _: root),
               patch.object(local.LocalShift, 'run', run),
               patch.object(local.LocalShift, 'watch', watch_without_delay),
               redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr):

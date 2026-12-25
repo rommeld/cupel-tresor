@@ -1,6 +1,7 @@
 """Host-side verification and storage of factory patches."""
 
 import base64
+from contextlib import suppress
 import hashlib
 import hmac
 import json
@@ -14,13 +15,17 @@ import tempfile
 import time
 import uuid
 
-from linear_agent_worker import ReviewResult, WorkerError, files_at, git, snapshot
+from linear_agent_worker import ANSWER_LIMIT, ReviewResult, WorkerError, files_at, git, snapshot
 
 
 DOCKER = 'docker'
 MODES = {'100644', '100755'}
 PROTECTED = {'.git', '.github', '.cupel', '.gitmodules', '.gitattributes'}
 LIMIT = 8 * 1024 * 1024
+
+
+class CheckFailed(WorkerError):
+    pass
 
 
 def require(condition):
@@ -33,9 +38,9 @@ def encode(value):
 
 
 def policy(settings):
-    require(isinstance(settings, dict) and {'image', 'commands', 'timeout'} <= settings.keys())
+    require(isinstance(settings, dict) and settings.keys() == {'image', 'commands', 'timeout'})
     image, commands, timeout = (settings[k] for k in ('image', 'commands', 'timeout'))
-    require(re.fullmatch(r'(?:[\w][\w./:@-]*@)?sha256:[0-9a-f]{64}', image, re.ASCII))
+    require(isinstance(image, str) and re.fullmatch(r'(?:[\w][\w./:@-]*@)?sha256:[0-9a-f]{64}', image, re.ASCII))
     require(type(timeout) in (int, float) and 0 < timeout <= 600)
     require(isinstance(commands, list) and 0 < len(commands) <= 20)
     for argv in commands:
@@ -59,6 +64,14 @@ def entries(changes):
         seen.add(name)
         result.append((name, mode, content))
     return result
+
+
+def review_evidence(evidence):
+    require(isinstance(evidence, str) and len(evidence) <= ANSWER_LIMIT and
+            evidence.startswith('VERDICT: PASS\nEvidence:') and evidence.split('Evidence:', 1)[1].strip() and
+            not re.search(r'(?im)^\s*VERDICT\s*:', evidence.partition('\n')[2]))
+    evidence.encode('utf-8')
+    return evidence
 
 
 def materialize(mirror, revision, checkout, changes):
@@ -89,6 +102,7 @@ def materialize(mirror, revision, checkout, changes):
     for name, mode, content in changes:
         if content is not None:
             path = checkout / name
+            require(name not in base or base[name][1] != mode or not path.is_file() or path.read_bytes() != content)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             path.chmod(int(mode, 8) & 0o777)
@@ -105,8 +119,13 @@ def active(cancelled):
         raise WorkerError('Patch verification was cancelled.')
 
 
-def check(checkout, settings, argv, cancelled):
-    active(cancelled)
+def all_passed(checks, settings):
+    expected = [{'argv': argv, 'exit': 0, 'timed_out': False} for argv in settings['commands']]
+    return encode(checks) == encode(expected)
+
+
+def check(checkout, settings, report, cancelled):
+    argv = report['argv']
     container = f'cupel-verify-{uuid.uuid4().hex}'
     env = {'PATH': os.defpath, 'HOME': str(checkout.parent),
            'DOCKER_CONFIG': str(checkout.parent / 'docker-config')}
@@ -117,28 +136,33 @@ def check(checkout, settings, argv, cancelled):
            '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m', '--env', 'HOME=/tmp', '--workdir', '/repo',
            '--mount', f'type=bind,src={checkout},dst=/repo,readonly', '--entrypoint', argv[0],
            settings['image'], *argv[1:]]
-    with subprocess.Popen(cmd, **io) as proc:
-        finished = False
-        try:
-            deadline = time.monotonic() + settings['timeout']
-            while True:
-                active(cancelled)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise WorkerError('Patch verification did not pass: timeout.')
-                try:
-                    status = proc.wait(timeout=min(0.1, remaining))
-                except subprocess.TimeoutExpired:
-                    continue
-                if status != 0:
-                    raise WorkerError(f'Patch verification did not pass: exit {status}.')
-                finished = True
-                return {'argv': argv, 'exit': status, 'timed_out': False}
-        finally:
-            if not finished:
+    proc = subprocess.Popen(cmd, **io)
+    try:
+        deadline = time.monotonic() + settings['timeout']
+        while True:
+            active(cancelled)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                report['timed_out'] = True
+                raise WorkerError('Patch verification did not pass: timeout.')
+            try:
+                status = proc.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            report['exit'] = status
+            active(cancelled)
+            if status != 0:
+                error = CheckFailed if 0 < status < 125 else WorkerError
+                raise error(f'Patch verification did not pass: exit {status}.')
+            return
+    finally:
+        if report['exit'] != 0:
+            try:
                 if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    proc.wait(timeout=1)
+            finally:
                 subprocess.run([DOCKER, 'rm', '-f', container], timeout=5, **io)
 
 
@@ -188,26 +212,29 @@ def verify(root, run, project, issue, repo_name, repo, revision, changes, review
         active(cancelled)
         identity = [run, project, issue, repo_name]
         settings, changes = policy(settings), entries(changes)
-        require(isinstance(review, ReviewResult) and 0 < len(review.evidence) <= 16000 and
-                review.evidence.startswith('VERDICT: PASS\nEvidence:') and
-                review.evidence.split('Evidence:', 1)[1].strip() and
-                not re.search(r'(?im)^\s*VERDICT\s*:', review.evidence.partition('\n')[2]))
+        require(isinstance(review, ReviewResult))
+        evidence = review_evidence(review.evidence)
         path, key = location(root, identity, create=True)
         require(not os.path.lexists(path))
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            checkout = Path(tmp).resolve() / 'checkout'
-            require(',' not in str(checkout))
-            checkout.mkdir(mode=0o755)
-            materialize(repo['mirror'], revision, checkout, changes)
-            checks = []
-            for index, argv in enumerate(settings['commands']):
-                try:
-                    checks.append(check(checkout, settings, argv, cancelled))
-                except WorkerError as error:
-                    skipped = settings['commands'][index + 1:]
-                    raise WorkerError(f'{error} Passed: {checks}. Failed: {argv}. Skipped: {skipped}.') from None
+        checks = [{'argv': argv, 'skipped': True} for argv in settings['commands']]
+        try:
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                checkout = Path(tmp).resolve() / 'checkout'
+                require(',' not in str(checkout))
+                checkout.mkdir(mode=0o755)
+                materialize(repo['mirror'], revision, checkout, changes)
+                for index, argv in enumerate(settings['commands']):
+                    active(cancelled)
+                    checks[index] = {'argv': argv, 'exit': None, 'timed_out': False}
+                    check(checkout, settings, checks[index], cancelled)
+            require(all_passed(checks, settings))
+            active(cancelled)
+        except Exception as error:
+            seal(path.with_suffix('.checks'), encode(dict(identity=identity, revision=revision, settings=settings,
+                 checks=checks, reason=str(error) if isinstance(error, WorkerError) else type(error).__name__)))
+            raise
         payload = encode({'version': 1, 'identity': identity, 'revision': revision, 'settings': settings,
-                          'review': review.evidence, 'checks': checks, 'entries': [
+                          'review': evidence, 'checks': checks, 'entries': [
                               (name, mode, None if data is None else base64.b64encode(data).decode())
                               for name, mode, data in changes]})
         tag = hmac.digest(key, payload, 'sha256').hex()
@@ -229,7 +256,10 @@ def load(root, run, project, issue, repo_name, settings):
         require(hmac.compare_digest(tag, hmac.digest(key, payload, 'sha256').hex().encode()))
         manifest = json.loads(payload)
         require(manifest['version'] == 1 and manifest['identity'] == identity and
-                manifest['settings'] == policy(settings))
+                encode(manifest['settings']) == encode(policy(settings)) and
+                re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', manifest['revision']) and
+                all_passed(manifest['checks'], settings))
+        review_evidence(manifest['review'])
         changes = entries([(name, mode, None if data is None else base64.b64decode(data, validate=True))
                            for name, mode, data in manifest['entries']])
         return manifest['revision'], changes, tag.decode()
