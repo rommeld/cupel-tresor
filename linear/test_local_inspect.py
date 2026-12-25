@@ -43,7 +43,7 @@ class LocalInspectTest(unittest.TestCase):
 
     def test_unrun_task_and_reference_forms(self):
         issue = self.board.add('private-title', ['alpha.txt', 'src/beta.py'])
-        expected = ('LOCAL-1 Todo\nPaths: alpha.txt, src/beta.py\nDependencies: none\n'
+        expected = ('LOCAL-1 Todo\nRole: builder\nPaths: alpha.txt, src/beta.py\nDependencies: none\n'
                     'Latest outcome: none\nRun: none\nWorktree: none\n')
         self.assertEqual(self.inspect('local-1'), expected)
         self.assertEqual(self.inspect(issue), expected)
@@ -51,7 +51,7 @@ class LocalInspectTest(unittest.TestCase):
     def test_paths_escape_control_characters_without_adding_output_lines(self):
         issue = self.board.add('fixture', ['src/line\n\r\t\x1b\x85\u2028\u202e.py'])
         self.assertEqual(self.inspect(issue),
-                         'LOCAL-1 Todo\nPaths: src/line\\n\\r\\t\\x1b\\x85\\u2028\\u202e.py\n'
+                         'LOCAL-1 Todo\nRole: builder\nPaths: src/line\\n\\r\\t\\x1b\\x85\\u2028\\u202e.py\n'
                          'Dependencies: none\nLatest outcome: none\nRun: none\nWorktree: none\n')
 
     def test_direct_dependencies_latest_result_and_private_fields(self):
@@ -65,7 +65,7 @@ class LocalInspectTest(unittest.TestCase):
         (self.root / 'worktrees' / run).mkdir(parents=True)
         output = self.inspect('LOCAL-3')
         self.assertEqual(output,
-                         'LOCAL-3 Backlog\nPaths: third.txt\nDependencies: LOCAL-2\n'
+                         'LOCAL-3 Backlog\nRole: builder\nPaths: third.txt\nDependencies: LOCAL-2\n'
                          f'Latest outcome: blocked\nRun: {run}\n'
                          f'Worktree: tresor-local/worktrees/{run} '
                          '(under Git common directory; present)\n')
