@@ -1,0 +1,162 @@
+import asyncio
+from contextlib import suppress
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+from linear_agent_worker import Stopped, WorkerError
+from local_runner import LocalRunner
+
+
+FIXTURE = '''
+import fcntl, json, os, signal, subprocess, sys
+from pathlib import Path
+
+prompt = sys.stdin.read()
+assert not sys.stdin.isatty()
+assert sys.argv[1:3] == ['--plain', '--trajectory'] and len(sys.argv) == 4
+assert 'local implementation worker, not the lead' in prompt
+assert '["src"]' in prompt and 'Do not commit, push, or merge' in prompt
+assert 'Run relevant tests' in prompt and 'Keep the handoff private' in prompt
+assert subprocess.check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD']).strip() == b'HEAD'
+task = prompt.splitlines()[-1]
+if task == 'wait':
+    if os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        lock = Path('src/lock').open('w')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path('src/ready').touch()
+    while True:
+        signal.pause()
+if task == 'ignored':
+    Path('ignored').write_text('out of scope')
+elif task == 'tracked':
+    Path('keep').unlink()
+elif task == 'staged':
+    Path('keep').write_text('modified')
+    subprocess.run(['git', 'add', 'keep'], check=True)
+    Path('keep').write_text('original')
+elif task == 'symlink':
+    Path('src/link').symlink_to('/does-not-exist')
+elif task in ('commit', 'reset'):
+    subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                    'commit', '--allow-empty', '-m', 'fixture'], check=True)
+    if task == 'reset':
+        subprocess.run(['git', 'reset', '--hard', 'HEAD^'], check=True)
+else:
+    Path('.cupel').mkdir(exist_ok=True)
+    Path('src/edit').write_text('fixture change')
+    Path('src/new').write_text('fixture new file')
+
+answer = json.dumps(dict(version=1, outcome='completed', evidence='Fixture passed.'))
+if task == 'invalid':
+    answer += ' trailing prose'
+if task == 'blocked':
+    answer = json.dumps(dict(version=1, outcome='blocked', reason='Fixture blocked.'))
+step = dict(source='agent', message=answer)
+if task == 'truncated':
+    step['extra'] = {'stop_reason': 'length'}
+print('fixture banner and tool output, not the handoff')
+Path(sys.argv[3]).write_text(json.dumps(dict(schema_version='ATIF-v1.7', steps=[
+    dict(source='agent', message='earlier output', tool_calls=[{}]), step])))
+'''
+
+
+class LocalRunnerTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo, self.root = temp / 'source', temp / 'state'
+        self.repo.mkdir()
+        self.root.mkdir(mode=0o700)
+        (self.repo / 'src').mkdir()
+        (self.repo / 'src' / 'edit').write_text('original')
+        (self.repo / 'keep').write_text('original')
+        (self.repo / '.gitignore').write_text('ignored\n')
+        env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (['init', '-q'], ['add', '--all'], ['commit', '-qm', 'fixture']):
+            subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            '-c', 'commit.gpgsign=false', *args], cwd=self.repo, env=env, check=True)
+        self.runner = LocalRunner(self.repo, self.root)
+        self.revision = self.runner.revision(self.runner.repos['local/repo'])
+        binary = temp / 'cupel'
+        binary.write_text(f'#!{sys.executable}\n{FIXTURE}')
+        binary.chmod(0o700)
+        self.runner.cupel = str(binary)
+        self.remembered = []
+
+    def task(self, name, *, cancelled=lambda: False):
+        identity = str(uuid.uuid4())
+        checkout = self.root / 'worktrees' / identity
+        event = dict(session=identity, paths=['src'], text='Approved fixture task:\n' + name)
+        return checkout, self.runner.run(event, 'local/repo', self.revision, None, self.remembered.append, cancelled)
+
+    async def test_preserves_scoped_changes_and_returns_only_private_handoff(self):
+        for name, outcome in (('edit', 'completed'), ('blocked', 'blocked')):
+            with self.subTest(outcome=outcome):
+                checkout, run = self.task(name)
+                answer, url = await run
+                self.assertEqual(json.loads(answer)['outcome'], outcome)
+                self.assertIsNone(url)
+                self.assertEqual(self.remembered[-1], checkout.name)
+                self.assertEqual((checkout / 'src' / 'edit').read_text(), 'fixture change')
+                self.assertEqual((checkout / 'src' / 'new').read_text(), 'fixture new file')
+                self.assertEqual((self.repo / 'src' / 'edit').read_text(), 'original')
+                self.assertFalse((self.repo / 'src' / 'new').exists())
+                self.assertEqual(list(self.root.iterdir()), [self.root / 'worktrees'])
+
+    async def test_rejects_out_of_scope_changes_unsafe_links_and_head_changes(self):
+        for name, message in (('ignored', 'outside the approved scope'), ('tracked', 'outside the approved scope'),
+                              ('staged', 'outside the approved scope'), ('symlink', 'symlink'),
+                              ('commit', 'changed HEAD'), ('reset', 'changed HEAD')):
+            with self.subTest(name=name):
+                checkout, run = self.task(name)
+                with self.assertRaisesRegex(WorkerError, message):
+                    await run
+                self.assertTrue(checkout.is_dir())
+
+    async def test_rejects_non_json_and_truncated_final_message(self):
+        for name in ('invalid', 'truncated'):
+            with self.subTest(name=name):
+                _, run = self.task(name)
+                with self.assertRaises(WorkerError):
+                    await run
+
+    async def test_cancel_and_timeout_stop_child_in_worker_group(self):
+        for reason in ('cancel', 'timeout'):
+            with self.subTest(reason=reason):
+                checkout, run = self.task('wait', cancelled=lambda: reason == 'cancel' and ready.exists())
+                ready = checkout / 'src' / 'ready'
+                job = asyncio.create_task(run)
+                try:
+                    async with asyncio.timeout(10):
+                        while not ready.exists() and not job.done():
+                            await asyncio.sleep(0.01)
+                        self.assertTrue(ready.exists())
+                        if reason == 'cancel':
+                            with self.assertRaises(Stopped):
+                                await job
+                        else:
+                            with self.assertRaises(TimeoutError):
+                                await asyncio.wait_for(job, timeout=0)
+                        with (checkout / 'src' / 'lock').open() as file:
+                            while True:
+                                try:
+                                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    break
+                                except BlockingIOError:
+                                    await asyncio.sleep(0.01)
+                finally:
+                    if not job.done():
+                        job.cancel()
+                        with suppress(asyncio.CancelledError, Stopped):
+                            await job
+
+
+if __name__ == '__main__':
+    unittest.main()
