@@ -188,6 +188,7 @@ class FloorTerminalTest(unittest.TestCase):
         block = 'block:00000000-0000-0000-0000-000000000001'
         label = 'Ada-fixture-raw-label'
         metadata = 'Fixture raw Rex metadata'
+        identity = 'fixture-private-turn'
         rex = self.repo / 'bin' / 'rex'
         rex.write_text(f'''#!/bin/sh
 : > "$HOME/rex-called"
@@ -197,12 +198,14 @@ case "$*" in
   '--autostart=false --timeout 400ms block call -b {block} program_status')
     state=working
     [ ! -f "$HOME/rex-waiting" ] || state=blocked
-    printf '{{"records":[{{"app":"cupel","state":"%s","updated_at":"2025-01-01T00:00:00Z","msg":"{metadata}"}}]}}\\n' "$state" ;;
+    stamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    printf '{{"records":[{{"id":"{identity}","app":"cupel","effective_app":"cupel","state":"%s",' "$state"
+    printf '"updated_at":"%s","owner":{{"pid":123}},"msg":"{metadata}"}}]}}\\n' "$stamp" ;;
   *) exit 1 ;;
 esac
 ''')
         rex.chmod(0o700)
-        forbidden = tuple(value.encode() for value in (block, label, metadata))
+        forbidden = tuple(value.encode() for value in (block, label, metadata, identity))
         with self.terminal('--demo', '--crew', guard_state=True, private=forbidden) as (until, key):
             until(rb'DEMO CREW / SIMULATED')
             key(b'q')
