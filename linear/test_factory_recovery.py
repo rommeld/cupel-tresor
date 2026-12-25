@@ -86,9 +86,11 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('reconcile', restarted.preview())
         await asyncio.wait_for(restarted.run(), 5)
         restarted.reconcile(row['run'])
+        self.assertEqual(restarted.latest(self.issue)['outcome'], 'failed')
         await asyncio.wait_for(restarted.run(), 5)
         self.assertEqual(self.board.cards[self.issue]['state'], 'Backlog')
         self.assertEqual(self.calls, [row['run']])
+        self.assertEqual(restarted.claims.spent(), 1)
         self.assertEqual(restarted.claims.active(), [])
 
     async def test_closed_goal_wins_over_completed_worker(self):

@@ -184,6 +184,52 @@ class DispatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shift.claims.active(), [])
         self.assertIn(f'{shift.limit} of {shift.limit} turns spent', shift.preview())
 
+    async def test_invalid_prerequisite_evidence_blocks_preview_and_spending(self):
+        self.board.cards[self.b]['blockers'] = [self.a]
+        shift = self.shift()
+        self.release[self.a].set()
+        self.release[self.b].set()
+        await asyncio.wait_for(shift.run(), 5)
+        self.board.transition(self.a, 'In Review', 'Done')
+        handoff = self.root / (shift.latest(self.a)['run'] + '.txt')
+        valid = handoff.read_text()
+        handoff.write_text('fixture private invalid evidence')
+
+        preview = shift.preview()
+        self.assertIn('B: prerequisite evidence unavailable', preview)
+        self.assertNotIn('fixture private', preview)
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [self.a])
+        self.assertEqual(shift.claims.spent(), 1)
+        self.assertEqual(self.states(self.b), ['Todo'])
+        self.assertNotIn('fixture private', str(self.board.messages))
+
+        handoff.write_text(valid)
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [self.a, self.b])
+        self.assertEqual(self.states(self.b), ['In Review'])
+
+    async def test_uncertain_publication_blocks_task_and_its_paths(self):
+        overlap = self.add('Overlap', 'src/nested')
+        shift = self.shift()
+        store = shift.claims.store
+        store.save('CREATE TABLE factory_promotion (project TEXT, issue TEXT, complete INTEGER)')
+        store.save('INSERT INTO factory_promotion VALUES (?, ?, 0)', shift.claims.project, self.a)
+        for gate in self.release.values():
+            gate.set()
+
+        preview = shift.preview()
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [self.b])
+        self.assertEqual(self.states(self.a, overlap), ['Todo', 'Todo'])
+        self.assertIn('A: publication unresolved', preview)
+        self.assertIn('Overlap: overlapping scope', preview)
+
+        store.save('UPDATE factory_promotion SET complete=1')
+        await asyncio.wait_for(shift.run(), 5)
+        self.assertEqual(self.calls, [self.b, self.a])
+        self.assertEqual(self.states(self.a, overlap), ['In Review', 'Todo'])
+
     async def test_board_read_failure_does_not_cancel_running_worker(self):
         d = self.add('D', 'checks')
         shift = self.shift()
