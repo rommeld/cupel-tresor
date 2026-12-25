@@ -46,16 +46,25 @@ class LocalRolesTest(unittest.IsolatedAsyncioTestCase):
 
     def test_cli_validates_log_flag_and_imports_only_for_triage(self):
         root = Path(self.enterContext(TemporaryDirectory()))
+        (root / 'src').mkdir()
         read_log = Mock(return_value='Fixture log marker')
-        with (patch.dict('sys.modules', {'triage': SimpleNamespace(read_log=read_log)}),
+        with (patch('triage.read_log', read_log),
               patch('local.checkout', return_value=(root, root)), patch('local.os.umask'),
               redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
             for flags in (['--role', 'triage'], ['--log', 'fixture.log']):
                 with self.assertRaises(SystemExit) as caught:
                     main(['add', 'Fixture', '--path', 'tests', *flags])
                 self.assertEqual(caught.exception.code, 2)
+            triage = ['add', 'Fixture', '--role', 'triage', '--log', 'fixture.log']
+            test_path = ['--path', 'tests/test_board.py']
+            for paths in (test_path, ['--path', 'src/board.py'], ['--path', 'src', *test_path],
+                          ['--path', '../board.py', *test_path]):
+                with self.assertRaises(SystemExit) as caught:
+                    main(triage + paths)
+                self.assertEqual(caught.exception.code, 1)
             read_log.assert_not_called()
-            self.assertEqual(main(['add', 'Fixture', '--path', 'tests', '--role', 'triage', '--log', 'fixture.log']), 0)
+            self.assertFalse((root / 'tresor-local').exists())
+            self.assertEqual(main(triage + ['--path', 'src/board.py', *test_path]), 0)
             read_log.assert_called_once_with(Path('fixture.log'))
             self.assertEqual(main(['inspect', 'LOCAL-1']), 0)
         self.assertIn('Role: triage', out.getvalue())

@@ -214,18 +214,20 @@ def operate(args):
     from local_board import LocalBoard
 
     repo, common = checkout(args.repo)
+    log = ''
+    if args.command == 'add' and args.role == 'triage':
+        import triage
+
+        paths = triage._scopes(args.path)
+        is_test = getattr(triage, 'is_test', None) or triage._regression
+        kinds = {is_test(path) for path in paths}
+        if kinds != {True, False} or any((repo / path).is_dir() for path in paths):
+            raise WorkerError('Triage requires explicit implementation and regression test files.')
+        log = triage.read_log(args.log)
     root = private_root(common)
     store = Store(root / 'local.sqlite3')
     board = LocalBoard(store, PROJECT)
     if args.command == 'add':
-        log = ''
-        if args.role == 'triage':
-            try:
-                from triage import read_log
-
-                log = read_log(args.log)
-            except Exception:
-                raise WorkerError('Could not import the private triage log.') from None
         issue = board.add(args.title, args.path, blockers=[board.resolve(ref) for ref in args.after],
                           role=args.role, log=log)
         print(board.read()[issue]['identifier'], issue)
