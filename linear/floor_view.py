@@ -27,6 +27,19 @@ def worker(row):
     return safe(row.get('worker'), r'Worker-[1-9][0-9]{0,5}|Stale')
 
 
+def confirmed(row):
+    return row.get('state') == 'In Progress' and worker(row).startswith('Worker-')
+
+
+def signal(row):
+    state = row.get('state')
+    if state == 'Todo' and row.get('waiting'):
+        return 'WAIT', 'warn', 0
+    if state == 'In Progress' and not confirmed(row):
+        return ('STALE' if worker(row) == 'Stale' else 'CHECK'), 'warn', 0
+    return STATES.get(state, ('UNKNOWN', 'dim', 0))
+
+
 class Screen:
     def __init__(self, width, height):
         self.width = width
@@ -110,8 +123,7 @@ def scenery(screen, y, x, w, h, mode, tick):
     screen.put(bottom - 3, right - 8, '/---\\', 'good')
     screen.put(bottom - 2, right - 8, f'|{face}|', lamp)
     screen.put(bottom, x + 1, ('-' * (w - 2)), 'dim')
-    screen.put(bottom, x + 3, f'[ {mode} ]', lamp)
-    screen.put(bottom, x + w - 18, '[ POWER / BELT ]', 'dim')
+    screen.put(bottom, x + 3, '[ 01 / CONVEYOR ]', 'accent')
 
 
 def tasks(screen, y, x, w, h, rows, selected):
@@ -128,13 +140,13 @@ def tasks(screen, y, x, w, h, rows, selected):
     for i, row in enumerate(excerpt, first):
         line = y + 2 + i - first
         chosen = i == selected
-        label, style, _ = STATES.get(row.get('state'), ('UNKNOWN', 'dim', 0))
+        label, style, _ = signal(row)
         if chosen:
             screen.put(line, x + 1, ' ' * (w - 2), 'highlight')
         screen.put(line, x + 2, f'{">" if chosen else " "} {task_id(row.get("id"))}',
                    'highlight' if chosen else 'normal', state_col - 3)
         screen.put(line, x + state_col, label, 'highlight' if chosen else style, crew_col - state_col - 1)
-        screen.put(line, x + crew_col, worker(row) or ('WAIT' if row.get('waiting') else '-'),
+        screen.put(line, x + crew_col, worker(row) or '-',
                    'highlight' if chosen else 'dim', w - crew_col - 2)
 
 
@@ -144,7 +156,7 @@ def inspect(screen, y, x, w, h, row, detail):
         screen.put(y + 1, x + 2, 'No task selected.', 'dim', w - 4)
         return
     state = row.get('state')
-    _, style, stage = STATES.get(state, ('UNKNOWN', 'dim', 0))
+    label, style, stage = signal(row)
     paths = row.get('paths')
     paths = paths if type(paths) is int and 0 <= paths < 1000000 else 0
     names = ('READY', 'WORK', 'REVIEW', 'DONE')
@@ -154,6 +166,8 @@ def inspect(screen, y, x, w, h, row, detail):
     outcome = row.get('outcome', '').lower() if isinstance(row.get('outcome'), str) else ''
     outcome = outcome.replace('_', ' ') if outcome in OUTCOMES else '-'
     status = state if state in STATES else 'Unknown'
+    if label in ('WAIT', 'STALE', 'CHECK'):
+        status += f' / {label}'
     if worker(row) == 'Stale':
         action = 'Stale claim: inspect before retry.'
     elif waiting:
@@ -181,48 +195,65 @@ def inspect(screen, y, x, w, h, row, detail):
         lines = lines[:h - 3] + [(f'... {len(lines) - h + 3} more lines', 'dim')]
     for line, (text, style) in enumerate(lines, y + 1):
         screen.put(line, x + 2, text, style, w - 4)
+    if not detail and w >= 38 and h >= 8 and all(len(text) <= w - 12 for text, _ in lines[2:5]):
+        face = '^_^' if state == 'Done' else 'o_o' if confirmed(row) else '-_-'
+        for i, part in enumerate(('/---\\', f'|{face}|', 'o---o'), 3):
+            screen.put(y + i, x + w - 8, part, 'good' if state == 'Done' else 'accent')
 
 
-def render(width, height, rows, selected, paused, tick, *, demo=False, detail=False, filter_name='All', message=''):
+def render(width, height, rows, selected, paused, tick, *, demo=False, detail=False, filter_name='All', message='',
+           running=None):
+    """Use confirmed unfiltered activity when supplied; counters describe visible rows."""
     screen = Screen(width, height)
     w, h = min(width, 112), min(height, 46)
     x, y = (width - w) // 2, (height - h) // 2
-    mode = ('PAUSED' if paused else 'RUNNING' if any(row.get('state') == 'In Progress'
-            and worker(row).startswith('Worker-') for row in rows) else 'IDLE')
+    active = sum(map(confirmed, rows))
+    mode = 'PAUSED' if paused else 'RUNNING' if (active if running is None else running) else 'IDLE'
     source = 'DEMO' if demo else 'LOCAL'
     clean = ''.join(c if ' ' <= c <= '~' else ' ' for c in message[:w]).strip()
-    notice = '! ' + clean if clean else f'{source} / {mode}'
+    badge = f'[ {source} | {mode} ]'
     selected = max(0, min(selected, len(rows) - 1))
     row = rows[selected] if rows else None
     if w < 36 or h < 12:
-        screen.put(y, x, notice, 'warn' if clean or paused else 'heading', w)
+        if w < len(badge):
+            short = f'{source} {mode}'
+            badge = short if len(short) <= w else source
+        screen.put(y, x, '! ' + clean if clean else badge, 'warn' if clean or paused else 'heading', w)
         if h > 1:
-            screen.put(y + 1, x, f'{source} SHIFT FLOOR / {mode}', 'heading', w)
+            screen.put(y + 1, x, badge if clean else 'SHIFT FLOOR', 'heading', w)
         if h > 2:
-            line = f'{task_id(row.get("id"))}: {STATES.get(row.get("state"), ("?",))[0]}' if row else 'No tasks in view.'
+            line = f'{task_id(row.get("id"))}: {signal(row)[0]}' if row else 'No tasks in view.'
             screen.put(y + 2, x, line, 'highlight', w)
         if h > 3:
             screen.put(y + h - 1, x, 'j/k move  ? help  q quit', 'dim', w)
         return screen.runs()
 
-    title = ' CUPEL TRESOR / SHIFT FLOOR '
-    badge = f'[ {source} | {mode} ]'
-    if w < len(title) + len(badge):
-        badge = f'[ {source} ]'
+    art = min(13, 7 + max(0, h - 24) // 2) if w >= 60 and h >= 21 else 0
+    header = 2 + bool(clean)
+    available = h - header - art - 3
+    wanted = (min(13, 9 + len(row.get('deps', ())) // max(1, (w - 4) // 22)) if detail and row else
+              max(len(rows) + 3, 8 if w >= 72 and row and not detail else 4))
+    area = min(available, wanted)
+    y = (height - (header + art + area + 3)) // 2
+    title = ' CUPEL TRESOR / SHIFT FLOOR ' if w >= 48 else ' SHIFT FLOOR '
     screen.put(y, x, title, 'heading', w - len(badge))
     screen.put(y, x + w - len(badge), badge, 'warn' if paused or demo else 'accent')
-    screen.put(y + 1, x, notice.ljust(w), 'highlight' if clean else 'accent', w)
+    if clean:
+        screen.put(y + 1, x, ('! ' + clean).ljust(w), 'highlight', w)
     active_filter = filter_name if filter_name in FILTERS else 'Custom'
-    counts = [f'{len(rows)} visible', f'view: {active_filter}']
-    for state, label in (('In Progress', 'work'), ('In Review', 'review'), ('Done', 'done')):
-        counts.append(f'{sum(row.get("state") == state for row in rows)} {label}')
-    screen.put(y + 2, x, '  /  '.join(counts), 'dim', w)
+    done = sum(row.get('state') == 'Done' for row in rows)
+    review = sum(row.get('state') == 'In Review' for row in rows)
+    counts = f'view: {active_filter}  /  {len(rows)} visible  /  {active} active  /  {review} review'
+    filled = 8 * done // len(rows) if rows else 0
+    meter = '[' + '#' * filled + '.' * (8 - filled) + f'] {done}/{len(rows)} done'
+    counter = y + header - 1
+    screen.put(counter, x, counts, 'dim', w - len(meter) - 2 if w >= 72 else w)
+    if w >= 72:
+        screen.put(counter, x + w - len(meter), meter, 'good' if done else 'dim')
 
-    art = min(16, 7 + max(0, h - 24) // 2) if w >= 60 and h >= 21 else 0
     if art:
-        scenery(screen, y + 3, x, w, art, mode, tick)
-    top = y + 3 + art
-    area = y + h - 3 - top
+        scenery(screen, y + header, x, w, art, mode, tick)
+    top = y + header + art
     if detail:
         inspect(screen, top, x, w, area, row, True)
     elif w >= 72:
@@ -231,11 +262,12 @@ def render(width, height, rows, selected, paused, tick, *, demo=False, detail=Fa
         inspect(screen, top, x + w - side, side, area, row, False)
     else:
         tasks(screen, top, x, w, area, rows, selected)
-    screen.put(y + h - 3, x, '-' * w, 'dim')
-    first = 'Arrows/j/k move | Enter details | Tab filter' if w >= 48 else 'j/k move  Enter details  Tab filter'
-    second = ('p pause/resume (confirm) | d demo | Space freeze | ? help | q quit' if w >= 67 else
+    footer = top + area
+    screen.put(footer, x, '-' * w, 'dim')
+    first = 'Arrows/j/k move | Enter details toggle | Tab filter' if w >= 52 else 'j/k move  Enter details  Tab filter'
+    second = ('p pause/resume (confirm) | d local/demo | Space freeze | ? help | q quit' if w >= 71 else
               'p confirm | d demo | Space freeze | ? help | q quit' if w >= 51 else
               'p confirm d demo Space freeze ? q')
-    screen.put(y + h - 2, x, first, 'accent', w)
-    screen.put(y + h - 1, x, second, 'dim', w)
+    screen.put(footer + 1, x, first, 'accent', w)
+    screen.put(footer + 2, x, second, 'dim', w)
     return screen.runs()
