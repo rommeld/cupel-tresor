@@ -16,8 +16,8 @@ from local_board import STATES
 
 
 OUTCOMES = {'completed', 'blocked', 'clarification_required', 'failed', 'verification_failed'}
-FILTERS = ('All', 'Ready', 'Active', 'Waiting', 'Review', 'Done')
-STATE_FILTERS = dict(Ready='Todo', Active='In Progress', Waiting='Backlog', Review='In Review', Done='Done')
+FILTERS = ('All', 'Todo', 'Active', 'Waiting', 'Review', 'Done')
+STATE_FILTERS = dict(Todo='Todo', Active='In Progress', Waiting='Backlog', Review='In Review', Done='Done')
 WORKER = re.compile(r'worker-([1-9]|10)')
 RUN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
@@ -99,7 +99,7 @@ class LocalData:
             unsettled = {issue for issue, in db.execute(
                 'SELECT issue FROM factory_final WHERE project=?', (self.project,))}
         occupied = claims.keys() | unsettled
-        held = {ids[issue] for issue in occupied & ids.keys()}
+        held = set()
         results = {}
         if 'factory_result' in tables:
             results = {issue: (run, outcome) for issue, run, outcome in db.execute('''
@@ -127,6 +127,8 @@ class LocalData:
                 if (issue not in unsettled and isinstance(run, str) and RUN.fullmatch(run)
                         and isinstance(expires, (int, float)) and math.isfinite(expires)):
                     label = 'Stale' if expires <= now else f'Worker-{match[1]}' if match else ''
+            if issue in occupied and not (state == 'In Progress' and label.startswith('Worker-')):
+                held.add(ids[issue])
             tree = False
             if isinstance(run, str) and RUN.fullmatch(run):
                 with suppress(FileNotFoundError):
@@ -201,7 +203,7 @@ class Controller:
     def update(self, snapshot):
         if snapshot.message in ('Local queue changed. Retrying.', 'Local queue unavailable.'):
             snapshot.rows = self.snapshot.rows
-            snapshot.held = frozenset(row['id'] for row in snapshot.rows)
+            snapshot.held = self.snapshot.held
         self.snapshot = snapshot
         self.select_rows()
         if self.pending is not None and snapshot.token != self.pending:
@@ -213,9 +215,8 @@ class Controller:
         name = FILTERS[self.filter]
         self.all_rows = demo_rows(self.tick) if self.demo else self.snapshot.rows
         self.rows = [row for row in self.all_rows if name == 'All' or
-                     (name == 'Waiting' and row['waiting']) or
-                     (row['state'] == STATE_FILTERS.get(name) and (name != 'Ready' or
-                      not row['waiting'] and row['id'] not in self.snapshot.held))]
+                     row['state'] == STATE_FILTERS.get(name) or
+                     (name == 'Waiting' and (row['waiting'] or row['id'] in self.snapshot.held))]
         self.selected = next((i for i, row in enumerate(self.rows) if row['id'] == picked),
                              min(self.selected, max(0, len(self.rows) - 1)))
         if picked is not None and (not self.rows or self.rows[self.selected]['id'] != picked):
@@ -309,6 +310,8 @@ def terminal(screen, controller, curses, render):
             label = 'DEMO' if controller.demo else 'LOCAL'
             lines = [[(line, 'normal')] for line in (f'{label} | Factory floor help', 'Arrows/j/k: move',
                      'Enter: toggle details | Esc: back', 'Tab: filter | Space: freeze',
+                     'Todo shows board state, not dispatch.', 'Waiting: Backlog, unmet prerequisites,',
+                     'or unreconciled claims and results.',
                      'p then y: pause/resume watch (LOCAL only)', 'd: switch LOCAL / DEMO', '? or Esc: close help | q: quit')]
         else:
             lines = render(max(0, width - 1), height, controller.rows, controller.selected, controller.snapshot.paused,

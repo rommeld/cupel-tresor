@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from factory_claims import Claims
 from factory_final import Finals, fingerprint
-from floor import Controller, LocalData, Snapshot, terminal
+from floor import FILTERS, Controller, LocalData, Snapshot, terminal
 from linear_agent import Store
 from local import PROJECT, main
 from local_board import LocalBoard
@@ -84,7 +84,7 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(controller.selected, 0)
         self.assertEqual(controller.rows, [before, row])
 
-    def test_ready_excludes_claims_and_unsettled_results(self):
+    def test_todo_includes_all_todo_and_waiting_keeps_visible_gates(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         store = Store(root / 'local.sqlite3')
         board = LocalBoard(store, PROJECT)
@@ -103,16 +103,25 @@ class FloorTest(unittest.TestCase):
                                   VALUES (?,?,?,?,?,?)''', PROJECT, issue, run, 'In Review',
                                fingerprint(board.read()[issue]), kind)
                     claims.release(issue, run)
-        ready = board.add('Ready', ['ready'])
+        prior = board.add('Unfinished prerequisite', ['other'])
+        dependent = board.add('Dependent', ['dependent'], [prior])
         cards = board.read()
         controller = Controller(lambda: LocalData(root, PROJECT))
         controller.update(controller.source.read())
         rows = {row['id']: row for row in controller.rows}
-        for issue in blocked:
+        for issue in [*blocked, dependent]:
             card = cards[issue]
             self.assertEqual(rows[card['identifier']]['waiting'], [cards[card['blockers'][0]]['identifier']])
         controller.key('\t')
-        self.assertEqual([row['id'] for row in controller.rows], [cards[ready]['identifier']])
+        self.assertEqual(FILTERS[controller.filter], 'Todo')
+        self.assertEqual([row['id'] for row in controller.rows],
+                         [card['identifier'] for card in cards.values()
+                          if card['state'] == 'Todo' and card['id'] != board.goal])
+        controller.key('\t')
+        controller.key('\t')
+        self.assertEqual(FILTERS[controller.filter], 'Waiting')
+        self.assertEqual({row['id'] for row in controller.rows},
+                         {card['identifier'] for card in cards.values()} - {'LOCAL-0', cards[prior]['identifier']})
 
     def test_running_requires_confirmed_worker_in_progress(self):
         controller = Controller(None)
