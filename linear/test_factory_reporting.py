@@ -11,6 +11,27 @@ from linear_agent_worker import WorkerError
 
 
 class ReportingTest(unittest.TestCase):
+    def test_notify_never_raises_on_claim_or_progress_delivery_failure(self):
+        for kind in ('CLAIM', 'PROGRESS'):
+            with self.subTest(kind=kind), TemporaryDirectory() as root:
+                board = DemoBoard()
+                issue = board.add('Task')
+                reporter = Reporter(board, Claims(Store(Path(root) / 'state.db'), 'fixture'), [issue])
+                comment = board.comment
+                attempts = []
+
+                def unavailable(issue, body, key):
+                    attempts.append(key)
+                    raise TimeoutError('Fixture delivery timeout.')
+
+                board.comment = unavailable
+                reporter.notify(issue, kind, kind.lower())
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(board.cards[issue]['comments'], [])
+                board.comment = comment
+                reporter.flush()
+                self.assertEqual(board.cards[issue]['comments'], [kind])
+
     def test_failed_issue_does_not_block_siblings_and_replays_after_restart(self):
         class Board(DemoBoard):
             offline = True
