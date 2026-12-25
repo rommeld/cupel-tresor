@@ -1,0 +1,307 @@
+"""Read-only local queue browser with an explicit watcher pause control."""
+
+from contextlib import closing, suppress
+from dataclasses import dataclass, field
+import json
+import math
+import os
+import re
+import sqlite3
+import stat
+import sys
+import time
+
+from local_board import STATES
+
+
+OUTCOMES = {'completed', 'blocked', 'clarification_required', 'failed', 'verification_failed'}
+FILTERS = ('All', 'Ready', 'Active', 'Waiting', 'Review', 'Done')
+STATE_FILTERS = dict(Ready='Todo', Active='In Progress', Waiting='Backlog', Review='In Review', Done='Done')
+WORKER = re.compile(r'worker-([1-9]|10)')
+RUN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+
+
+@dataclass
+class Snapshot:
+    rows: list = field(default_factory=list)
+    token: tuple | None = None
+    message: str = ''
+
+    @property
+    def paused(self):
+        return self.token is not None and self.token[1] is not None
+
+
+class LocalData:
+    def __init__(self, root, project):
+        self.root = root
+        self.db = root / 'local.sqlite3' if root is not None else None
+        self.flag = root / f'{project}.paused' if root is not None else None
+        self.project = project
+
+    def token(self):
+        root = self.root.lstat()
+        db = self.db.lstat()
+        if (not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or root.st_mode & 0o077
+                or not stat.S_ISREG(db.st_mode) or db.st_uid != os.getuid()):
+            raise ValueError('Unsafe local state.')
+        try:
+            flag = self.flag.lstat()
+        except FileNotFoundError:
+            marker = None
+        else:
+            if not stat.S_ISREG(flag.st_mode) or flag.st_uid != os.getuid():
+                raise ValueError('Unsafe pause marker.')
+            marker = (flag.st_dev, flag.st_ino, flag.st_mtime_ns, flag.st_ctime_ns)
+        return ((root.st_dev, root.st_ino, db.st_dev, db.st_ino), marker)
+
+    def read(self):
+        if self.db is None:
+            return Snapshot(message='No local queue.')
+        try:
+            token = self.token()
+            wal = self.db.with_name(self.db.name + '-wal')
+            idle = not wal.exists()
+            if not idle and not self.db.with_name(self.db.name + '-shm').is_file():
+                return Snapshot(message='Local queue unavailable.')
+            before = self.db.stat().st_mtime_ns
+            uri = self.db.as_uri() + '?mode=ro' + ('&immutable=1' if idle else '')
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                db.execute('BEGIN')
+                rows = self.rows(db)
+            if idle and (wal.exists() or before != self.db.stat().st_mtime_ns):
+                return Snapshot(message='Local queue changed. Retrying.')
+            if self.token() != token:
+                return Snapshot(message='Local queue changed. Retrying.')
+            return Snapshot(rows, token)
+        except FileNotFoundError:
+            return Snapshot(message='No local queue.')
+        except (OSError, ValueError, sqlite3.Error, RecursionError):
+            return Snapshot(message='Local queue unavailable.')
+
+    def rows(self, db):
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'local_issue' not in tables:
+            return []
+        records = list(db.execute('''SELECT issue, number, state, blockers,
+                                    CASE WHEN json_valid(paths) THEN json_array_length(paths) ELSE 0 END
+                                    FROM local_issue WHERE project=? AND number>0 ORDER BY number''', (self.project,)))
+        ids = {issue: f'LOCAL-{n}' for issue, n, *_ in records if type(n) is int and n > 0}
+        states = {issue: state for issue, _, state, *_ in records}
+        claims = {}
+        if 'factory_claim' in tables:
+            claims = {issue: (run, worker, expires) for issue, run, worker, expires in db.execute(
+                'SELECT issue, run, worker, expires FROM factory_claim WHERE project=?', (self.project,))}
+        results = {}
+        if 'factory_result' in tables:
+            results = {issue: (run, outcome) for issue, run, outcome in db.execute('''
+                SELECT issue, run, outcome FROM factory_result WHERE project=? AND repo='local/repo'
+                AND goal=(SELECT issue FROM local_issue WHERE project=? AND number=0)
+                AND rowid IN (SELECT max(rowid) FROM factory_result WHERE project=? AND repo='local/repo'
+                  AND goal=(SELECT issue FROM local_issue WHERE project=? AND number=0) GROUP BY issue)''',
+                (self.project,) * 4)}
+        now = time.time()
+        rows = []
+        for issue, _, state, raw, count in records:
+            if issue not in ids or state not in STATES:
+                continue
+            blockers = json.loads(raw)
+            if not isinstance(blockers, list) or not all(isinstance(dep, str) for dep in blockers):
+                raise ValueError('Invalid dependencies.')
+            deps = [dep for dep in blockers if dep in ids]
+            run, outcome = results.get(issue, ('', ''))
+            label = ''
+            if issue in claims:
+                run, worker, expires = claims[issue]
+                match = WORKER.fullmatch(worker) if isinstance(worker, str) else None
+                if isinstance(expires, (int, float)) and math.isfinite(expires):
+                    label = 'Stale' if expires <= now else f'Worker-{match[1]}' if match else ''
+            tree = False
+            if isinstance(run, str) and RUN.fullmatch(run):
+                with suppress(FileNotFoundError):
+                    tree = stat.S_ISDIR((self.root / 'worktrees' / run).lstat().st_mode)
+            rows.append(dict(id=ids[issue], state=state, worker=label, deps=[ids[d] for d in deps],
+                             waiting=[ids[d] for d in deps if states[d] != 'Done'], paths=count or 0,
+                             outcome=outcome if outcome in OUTCOMES else '', tree=tree))
+        return rows
+
+    def toggle(self, expected):
+        try:
+            if expected is None or self.token() != expected:
+                return 'Pause state changed. Try again.'
+            if expected[1] is not None:
+                self.flag.unlink()
+                return 'Watch resumed.'
+            fd = os.open(self.flag, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            return 'Watch paused.'
+        except (OSError, ValueError):
+            return 'Pause state changed or is unavailable.'
+
+
+def demo_rows(tick):
+    phase = (tick // 12) % 4
+    states = ('Todo', 'In Progress', 'In Review', 'Done')
+    return [dict(id=f'LOCAL-{i}', state=state, worker='Worker-1' if state == 'In Progress' else '',
+                 deps=deps, waiting=deps if phase < 3 else [], paths=i,
+                 outcome='completed' if state in ('Done', 'In Review') else '',
+                 tree=state in ('In Progress', 'In Review', 'Done'))
+            for i, state, deps in ((1, states[phase], []), (2, 'Todo', ['LOCAL-1']))]
+
+
+class Controller:
+    def __init__(self, source, demo=False):
+        self.source, self.demo = source, demo
+        self.snapshot = Snapshot()
+        self.selected = self.filter = self.tick = 0
+        self.frozen = self.detail = self.help = False
+        self.simulate = True
+        self.pending = None
+        self.message = ''
+        self.rows = []
+
+    def update(self, snapshot):
+        if snapshot.message in ('Local queue changed. Retrying.', 'Local queue unavailable.'):
+            snapshot.rows = self.snapshot.rows
+        self.snapshot = snapshot
+        self.select_rows()
+        if self.pending is not None and snapshot.token != self.pending:
+            self.pending = None
+            self.message = 'Pause state changed. Try again.'
+
+    def select_rows(self):
+        picked = self.rows[self.selected]['id'] if self.rows else None
+        name = FILTERS[self.filter]
+        rows = demo_rows(self.tick) if self.demo else self.snapshot.rows
+        self.rows = [row for row in rows if name == 'All' or
+                     (name == 'Waiting' and row['waiting']) or
+                     (row['state'] == STATE_FILTERS.get(name) and (name != 'Ready' or not row['waiting']))]
+        self.selected = next((i for i, row in enumerate(self.rows) if row['id'] == picked),
+                             min(self.selected, max(0, len(self.rows) - 1)))
+        if picked is not None and (not self.rows or self.rows[self.selected]['id'] != picked):
+            self.detail = False
+
+    def frame(self):
+        if not self.frozen and (not self.demo or self.simulate):
+            self.tick += 1
+            if self.demo:
+                self.select_rows()
+
+    def key(self, key):
+        if key == 'q':
+            return False
+        if key == '\x1b':
+            self.pending = None
+            self.help = self.detail = False
+            self.message = ''
+        elif self.pending is not None:
+            if key == 'y' and not self.demo:
+                expected, self.pending = self.pending, None
+                self.message = self.source.toggle(expected)
+                self.update(self.source.read())
+            else:
+                self.message = 'Pause change canceled.'
+            self.pending = None
+        elif key == '?':
+            self.help = not self.help
+        elif self.help:
+            return True
+        elif key == '\t':
+            self.filter = (self.filter + 1) % len(FILTERS)
+            self.select_rows()
+        elif key in ('j', 'k', 'down', 'up'):
+            offset = 1 if key in ('j', 'down') else -1
+            self.selected = max(0, min(self.selected + offset, len(self.rows) - 1))
+        elif key in ('\n', '\r', 'enter') and self.rows:
+            self.detail = True
+        elif key == ' ':
+            self.frozen = not self.frozen
+        elif key == 'd' and self.demo:
+            self.simulate = not self.simulate
+        elif key == 'p':
+            if self.demo or self.snapshot.token is None:
+                self.message = 'Pause control unavailable.'
+            else:
+                self.pending = self.snapshot.token
+                self.message = ('Resume' if self.snapshot.paused else 'Pause') + ' watch? y confirms.'
+        return True
+
+
+def plain(controller):
+    print(('Simulated shift' if controller.demo else 'Local factory floor') +
+          (' | Paused' if controller.snapshot.paused else ''))
+    if controller.snapshot.message:
+        print(controller.snapshot.message)
+    for row in controller.rows:
+        print(' '.join(filter(None, (row['id'], row['state'], row['worker']))))
+
+
+def terminal(screen, controller, curses, render):
+    with suppress(curses.error):
+        curses.curs_set(0)
+    screen.timeout(250)
+    styles = dict(normal=0, dim=curses.A_DIM, heading=curses.A_BOLD, highlight=curses.A_REVERSE,
+                  accent=curses.A_BOLD, good=0, warn=curses.A_BOLD, bad=curses.A_BOLD)
+    if curses.has_colors():
+        for index, (key, color) in enumerate((('accent', curses.COLOR_CYAN), ('good', curses.COLOR_GREEN),
+                                               ('warn', curses.COLOR_YELLOW), ('bad', curses.COLOR_RED)), 1):
+            with suppress(curses.error):
+                curses.init_pair(index, color, curses.COLOR_BLACK)
+                styles[key] |= curses.color_pair(index)
+    keys = {curses.KEY_UP: 'up', curses.KEY_DOWN: 'down', curses.KEY_ENTER: 'enter'}
+    refreshed = animated = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if not controller.demo and now - refreshed >= 2:
+            controller.update(controller.source.read())
+            refreshed = now
+        if now - animated >= 0.25:
+            controller.frame()
+            animated = now
+        height, width = screen.getmaxyx()
+        if controller.help:
+            lines = [[(line, 'normal')] for line in ('Factory floor help', 'j/k or arrows: move',
+                     'Enter: detail | Esc: back', 'Tab: filter | Space: freeze',
+                     'p then y: pause/resume watch', 'd: toggle simulation (demo only)', 'q: quit')]
+        else:
+            message = controller.snapshot.message or controller.message
+            if controller.demo:
+                message = ('Simulated shift running. ' if controller.simulate else 'Simulated shift stopped. ') + message
+            lines = render(width, height, controller.rows, controller.selected, controller.snapshot.paused,
+                           controller.tick, demo=controller.demo, detail=controller.detail,
+                           filter_name=FILTERS[controller.filter], message=message)
+        screen.erase()
+        for y, line in enumerate(lines[:height]):
+            x = 0
+            for text, style in line:
+                if x >= width - 1:
+                    break
+                with suppress(curses.error):
+                    screen.addnstr(y, x, text, width - x - 1, styles.get(style, 0))
+                    _, x = screen.getyx()
+        screen.refresh()
+        try:
+            key = screen.get_wch()
+        except curses.error:
+            key = None
+        if key is not None and key != curses.KEY_RESIZE and not controller.key(keys.get(key, key)):
+            return
+
+
+def launch(root, project, demo=False):
+    source = LocalData(root, project)
+    controller = Controller(source, demo)
+    controller.update(Snapshot() if demo else source.read())
+    if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('TERM') not in (None, '', 'dumb'):
+        try:
+            import curses
+            from floor_view import render
+        except ImportError:
+            pass
+        else:
+            try:
+                curses.wrapper(terminal, controller, curses, render)
+                return
+            except curses.error:
+                pass
+    plain(controller)

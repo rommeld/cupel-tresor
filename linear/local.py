@@ -190,6 +190,18 @@ def inspect(shift, reference):
 
 
 def operate(args):
+    if args.command == 'tui':
+        from floor import launch
+
+        common = None
+        if not args.demo:
+            try:
+                _, common = checkout(args.repo)
+            except (OSError, ValueError, WorkerError):
+                pass
+        launch(common / 'tresor-local' if common is not None else None, PROJECT, args.demo)
+        return
+
     from local_board import LocalBoard
 
     repo, common = checkout(args.repo)
@@ -256,6 +268,7 @@ def main(argv=None):
     add.add_argument('title')
     add.add_argument('--path', action='append', required=True)
     add.add_argument('--after', action='append', default=[])
+    commands.add_parser('tui').add_argument('--demo', action='store_true')
     for name in ('preview', 'status', 'inspect', 'pause', 'resume', 'retry', 'accept', 'run', 'watch'):
         command = commands.add_parser(name)
         if name == 'status':
@@ -275,7 +288,8 @@ def main(argv=None):
         minimum = 0 if args.command == 'preview' else 1
         if not minimum <= args.turn_limit <= MAX_TURNS or not 1 <= args.workers <= 10:
             parser.error(f'Expected a turn limit from {minimum} to {MAX_TURNS} and 1 to 10 workers.')
-    os.umask(0o077)
+    if args.command != 'tui':
+        os.umask(0o077)
     try:
         operate(args)
     except KeyboardInterrupt:
