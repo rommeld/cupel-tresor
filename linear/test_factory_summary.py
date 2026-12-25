@@ -47,7 +47,72 @@ class SummaryTest(unittest.TestCase):
             cards = self.board.read()
             shift.summarize(cards, shift.queue(cards, reporting=True)[1])
         return next(body for body in reversed(self.board.cards[self.goal]['comments'])
-                    if body.startswith('Grandmaster\n'))
+                    if body.startswith('Grandmaster\n')) if self.summary_calls else None
+
+    def test_goal_summary_retries_after_owner_lookup_recovers(self):
+        shift = self.shift()
+
+        def unavailable(issue):
+            raise WorkerError('Fixture owner lookup unavailable.')
+
+        shift.reporter._owner = unavailable
+        self.assertIsNone(self.scan(shift))
+        store = shift.claims.store
+        self.assertFalse(store.one("SELECT delivered FROM factory_summary WHERE channel='goal'")['delivered'])
+        self.assertIsNone(store.one('SELECT * FROM factory_report WHERE issue=?', self.goal))
+
+        legacy = store.one("SELECT digest, generation FROM factory_summary WHERE channel='goal'")
+        old_key = f'status:fixture:{self.goal}:summary:{self.goal}:goal:{legacy["generation"]}:{legacy["digest"]}'
+        store.save('INSERT INTO factory_report(project,issue,key,body) VALUES(?,?,?,?)',
+                   'fixture', self.goal, old_key, 'Superseded fixture summary')
+        store.save("UPDATE factory_summary SET delivered=1 WHERE channel='goal'")
+        self.board.cards[self.goal]['assignee'] = 'fixture-new-owner'
+        notes = self.scan(self.shift())
+        self.assertIn('**Next**', notes)
+        self.assertNotIn('fixture-new-owner', notes)
+        self.assertEqual(self.scan(self.shift()), notes)
+        self.assertEqual(len(self.summary_calls), 1)
+        self.assertNotEqual(self.summary_calls[0], old_key)
+        self.assertIsNone(store.one('SELECT * FROM factory_report WHERE issue=?', self.goal))
+
+    def test_goal_summary_replaces_pending_snapshot_without_replaying_it(self):
+        shift = self.shift()
+        comment = self.board.comment
+        attempts = []
+
+        def unavailable(issue, body, key):
+            attempts.append(key)
+            raise WorkerError('Fixture delivery unavailable.')
+
+        self.board.comment = unavailable
+        self.assertIsNone(self.scan(shift))
+        self.assertEqual(len(attempts), 1)
+        self.board.comment = comment
+        self.board.cards[self.goal]['assignee'] = 'fixture-new-owner'
+        shift.reporter.flush()
+        self.assertIsNone(self.scan(self.shift()))
+        self.board.cards[self.a]['priority'] = 1
+        self.assertIn('priority 1', self.scan(self.shift()))
+        self.assertEqual(len(self.summary_calls), 1)
+        self.assertNotEqual(self.summary_calls[0], attempts[0])
+        self.assertIsNone(shift.claims.store.one('SELECT * FROM factory_report WHERE issue=?', self.goal))
+
+    def test_goal_summary_reuses_key_if_post_commits_but_confirmation_is_lost(self):
+        shift = self.shift()
+        comment = self.board.comment
+
+        def lose_response(issue, body, key):
+            comment(issue, body, key)
+            raise TimeoutError('Fixture lost response.')
+
+        self.board.comment = lose_response
+        original = self.scan(shift)
+        self.assertFalse(shift.claims.store.one("SELECT delivered FROM factory_summary WHERE channel='goal'")['delivered'])
+        self.board.comment = comment
+        self.assertEqual(self.scan(self.shift()), original)
+        self.assertEqual(len(self.summary_calls), 2)
+        self.assertEqual(self.summary_calls[0], self.summary_calls[1])
+        self.assertEqual(self.board.cards[self.goal]['comments'], [original])
 
     def test_scoped_replay_progress_blocker_reassignment_review_and_completion(self):
         shift = self.shift()

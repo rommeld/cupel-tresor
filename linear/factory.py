@@ -113,10 +113,22 @@ class Reporter:
         self._enqueue(issue, body, key, strict=False)
         self.flush(strict=False)
 
+    def send_summary(self, issue, body, key, expected_owner):
+        owner = self._owner(issue)
+        if owner != expected_owner:
+            raise WorkerError('Summary target was reassigned.')
+        self.store.save('INSERT OR IGNORE INTO factory_report(project,issue,key,body,owner) VALUES(?,?,?,?,?)',
+                        self.project, issue, key, body, owner)
+        row = self.store.one('SELECT owner FROM factory_report WHERE key=?', key)
+        if not row or row['owner'] != owner:
+            raise WorkerError('Pending summary has a different owner snapshot.')
+        self.board.comment(issue, body, key)
+
     def flush(self, *, strict=True, issue=None):
         with self.lock:
             with self.store.db() as db:
                 rows = db.execute("""SELECT * FROM factory_report WHERE project=? AND key GLOB 'status:*'
+                                     AND key NOT GLOB 'status:*:summary:*'
                                      ORDER BY seq""", (self.project,)).fetchall()
             failed, first_error = set(), None
             for row in rows:
@@ -969,6 +981,7 @@ class Shift:
         store = self.claims.store
         scope = self.claims.project, self.goal, channel
         digest = sha256(body.encode()).hexdigest()
+        prefix = f'status:{self.claims.project}:{self.goal}:summary:'
         with store.db() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('''INSERT INTO factory_summary VALUES (?,?,?,?,1,0)
@@ -976,10 +989,30 @@ class Shift:
                 generation=generation+1, delivered=0 WHERE digest<>excluded.digest''', (*scope, digest))
             row = db.execute('SELECT generation, delivered FROM factory_summary WHERE project=? AND goal=? AND channel=?',
                              scope).fetchone()
-        if not row['delivered']:
-            send(body, f'summary:{self.goal}:{channel}:{row["generation"]}:{digest}')
-            store.save('''UPDATE factory_summary SET delivered=1
-                WHERE project=? AND goal=? AND channel=? AND generation=?''', *scope, row['generation'])
+            generation, delivered = row['generation'], row['delivered']
+            key = f'{self.goal}:{channel}:{generation}:{digest}'
+            if channel == 'goal':
+                pending = db.execute('SELECT owner FROM factory_report WHERE key=?', (prefix + key,)).fetchone()
+                if pending:
+                    # Older summaries could be marked delivered even while still queued.
+                    delivered = 0
+                    if pending['owner'] is None:
+                        generation += 1
+                        key = f'{self.goal}:{channel}:{generation}:{digest}'
+                    db.execute('UPDATE factory_summary SET generation=?, delivered=0 WHERE project=? AND goal=? AND channel=?',
+                               (generation, *scope))
+                db.execute('DELETE FROM factory_report WHERE project=? AND issue=? AND key GLOB ? AND key<>?',
+                           (self.claims.project, self.goal, prefix + '*', prefix + key))
+                key = prefix + key
+            else:
+                key = 'summary:' + key
+        if not delivered:
+            send(body, key)
+            with store.db() as db:
+                db.execute('''UPDATE factory_summary SET delivered=1
+                    WHERE project=? AND goal=? AND channel=? AND generation=?''', (*scope, generation))
+                if channel == 'goal':
+                    db.execute('DELETE FROM factory_report WHERE key=?', (key,))
 
     def summarize(self, cards, summary):
         if self.stopped() or self.goal not in cards or getattr(self.board, 'project', self.claims.project) != self.claims.project:
@@ -1003,8 +1036,13 @@ class Shift:
             self._send_summary('project', update, lambda body, key: self.board.project_update(body, key, health=health))
         except (WorkerError, OSError, AttributeError):
             summary += '\n\n**Project update (manual)**\n\n' + update
-        self._send_summary('goal', 'Grandmaster\n\n' + summary,
-                           lambda body, key: self.reporter.notify(self.goal, body, key))
+        goal = cards[self.goal]
+        owner = json.dumps([goal['assignee'], goal['delegate']])
+        try:
+            self._send_summary('goal', 'Grandmaster\n\n' + summary,
+                               lambda body, key: self.reporter.send_summary(self.goal, body, key, owner))
+        except (WorkerError, OSError):
+            pass
 
 
 def configured_shift(root, linear):
