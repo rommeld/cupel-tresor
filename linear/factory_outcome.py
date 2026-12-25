@@ -72,11 +72,13 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
-def context_json(card, paths, peers, prerequisites) -> str:
-    """Keep whole results and whole recent comments in separate fields."""
+def context_json(card, paths, peers, prerequisites, *, peer_requests=()) -> str:
+    """Keep whole handoffs and whole recent comments in separate fields."""
     task = {key: value for key, value in card.items() if key not in ('comments', 'assignee', 'delegate')}
     task['comments'] = []
     data = dict(card=task, paths=paths, peers=peers, prerequisites=[], history_omitted=False)
+    if peer_requests:
+        data['peer_requests'] = [{key: item[key] for key in ('issue', 'run', 'question')} for item in peer_requests]
     histories = [(task['comments'], card['comments'])]
     for item in prerequisites:
         record = {key: item[key] for key in ('issue', 'revision', 'run', 'result')}
@@ -96,13 +98,13 @@ def context_json(card, paths, peers, prerequisites) -> str:
         comment = next(source, None)
         if comment is None:
             continue
+        pending.append((target, source))
         if len(comment) <= budget:
             size = len(_json(comment)) + bool(target)
             if size + (remaining == 1) <= budget:
                 target.append(comment)
                 remaining -= 1
                 budget -= size
-                pending.append((target, source))
 
     for target, _ in histories:
         target.reverse()

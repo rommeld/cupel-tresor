@@ -80,3 +80,15 @@ class WorkerContextTest(unittest.TestCase):
         prereq['result'] = COMPLETE | {'evidence': 'x' * 24000}
         with self.assertRaisesRegex(ValueError, 'Mandatory'):
             context_json(card, [], PEERS, [prereq])
+
+    def test_peer_question_is_complete_and_an_oversized_comment_cannot_hide_a_resolution(self):
+        card = dict(id='task', comments=[])
+        request = dict(issue='dependent', run='fixture-run', question='Which mode?')
+        prerequisite = dict(issue=PEER, revision='base', run='prior-run', result=COMPLETE,
+                            comments=['Use fixture mode.', 'x' * 24000])
+        context = json.loads(context_json(card, [], PEERS, [prerequisite], peer_requests=[request]))
+        self.assertEqual(context['peer_requests'], [request])
+        self.assertEqual(context['prerequisites'][0]['comments'], ['Use fixture mode.'])
+        self.assertTrue(context['history_omitted'])
+        with self.assertRaisesRegex(ValueError, 'Mandatory'):
+            context_json(card, [], PEERS, [], peer_requests=[request | {'question': 'x' * 24000}])
