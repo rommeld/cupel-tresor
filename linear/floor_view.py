@@ -120,20 +120,45 @@ def sky(screen, y, x, w, tick):
     screen.put(y + 5, x + w // 2 - 8, '  NIGHT SHIFT  ', 'gold')
 
 
-def route(index, state, tick, left, right, rail, rise):
+def route(index, state, tick, left, right):
     if state not in ('idle', 'working'):
-        return left, rail, False, 1
+        return left, False, 1
     steps = (right - left + 1) // 2
     phase = (tick + 7 * index) % (2 * steps + 14)
     if phase < 5:
-        return left, rail, False, 1
+        return left, False, 1
     if phase < 5 + steps:
         step, facing = phase - 4, 1
     elif phase < 14 + steps:
-        return right, rail - rise, False, 1
+        return right, False, 1
     else:
         step, facing = 2 * steps + 13 - phase, -1
-    return left + (right - left) * step // steps, rail - rise * step // steps, True, facing
+    return left + (right - left) * step // steps, True, facing
+
+
+def platform(screen, front, left, span, depth, tier):
+    edge = 'ice' if tier == 0 else 'violet'
+    screen.put(front - depth, left + depth, '.' + '_' * (span - 2) + '.', edge)
+    for level in range(depth - 1, 0, -1):
+        at = left + level
+        screen.put(front - level, at, '/', edge)
+        screen.put(front - level, at + span - 1, '/:|', 'violet')
+    screen.put(front, left, '+' + '=' * (span - 2) + '+::/', edge)
+    screen.put(front + 1, left, '|' + '-' * (span - 2) + '|:/', 'violet')
+
+
+def incline(at, start, landing, rise):
+    return rise * min(at - start, landing - start) // (landing - start)
+
+
+def aisle(screen, ground, start, landing, end, rise, tick):
+    previous = ground
+    for col in range(start, end + 1):
+        row = ground - incline(col, start, landing, rise)
+        light = row == previous and (col - start) % 4 == 2 and (col - tick // 2) % 3 == 0
+        glyph = '/' if row != previous else 'o' if light else '=' if col >= landing else '_'
+        screen.put(row, col, glyph, 'gold' if light else 'dim')
+        previous = row
 
 
 def crew_deck(screen, y, x, w, h, label, people, mode, tick):
@@ -141,7 +166,8 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
     badge = '@' if label.startswith('REX ') else ':'
     if w >= len(label) + 27:
         screen.put(y, x + w - 24, ' DOCK  /  SERVICE BAYS ', 'key')
-    compact = h < 17
+    raised = w >= 90 and h >= 16
+    compact = w < 114 or h < (20 if raised else 17)
     sw, sh = (5, 3) if compact else (7, 5)
     for i, (name, state) in enumerate(people):
         status, lamp = STATUS[state]
@@ -152,43 +178,50 @@ def crew_deck(screen, y, x, w, h, label, people, mode, tick):
             screen.put(y + 2, left, status, lamp, right - left - 1)
             continue
         tier, bay = divmod(i, 3)
-        origin, span = x + (1 if tier else 5), w - 8
-        left, right = (origin + b * span // 3 for b in (bay, bay + 1))
         top, rail = (y + 1, y + h // 2) if not tier else (y + h // 2 + 1, y + h - 1)
-        rise = min(4, rail - top - sh - 1)
+        origin, span, ground = x + (1 if tier else 5), w - 8, rail - 1
+        if raised:
+            depth = min(14, rail - top - 2)
+            origin, span, ground = x + (2 if tier else 7), w - 11 - depth, rail - 2
+            if not bay:
+                platform(screen, rail - 1, origin, span, depth, tier)
+        left, right = (origin + b * span // 3 for b in (bay, bay + 1))
+        rise = min(4, ground - top - sh)
+        if raised:
+            rise = min(rise, depth - sh - 1)
         machine = right - (6 if compact else 9)
-        dock = left + 2
-        end = machine - sw - (4 if state == 'idle' else 1)
-        sx, feet, walking, facing = route(i, state if mode != 'PAUSED' else '', tick, dock, end, rail - 1, rise)
+        dock = left + (sh + 2 if raised else 2)
+        pad = machine - sw - 1
+        landing = pad - 3
+        end = landing if state == 'idle' else pad
+        sx, walking, facing = route(i, state if mode != 'PAUSED' else '', tick, dock, end)
+        feet = ground - incline(sx, dock, landing, rise)
         role = ' ' + ROLES[i] if name in NAMES and len(name) + len(status) + len(ROLES[i]) + 8 <= right - left else ''
         screen.put(top, left + 1, f'{badge}{name}{role}', hue)
         screen.put(top, right - len(status) - 3, f'[{status}]', lamp)
-        screen.put(rail, left, '/' + '=' * (right - left - 3) + '/', 'ice' if not tier else 'violet')
+        if not raised:
+            screen.put(rail, left, '/' + '=' * (right - left - 3) + '/', 'ice' if not tier else 'violet')
         for at in range(left + 3, right - 3, 6):
-            screen.put(rail, at, '<' if mode == 'RUNNING' else '.', 'muted')
+            screen.put(rail, at, '<' if mode == 'RUNNING' else '+', 'muted')
         cargo = left + 2 + (tick // 2 + 9 * i) % (right - left - 6)
         screen.put(rail, cargo, '[#]', 'gold' if mode == 'RUNNING' else 'violet')
-        for at in range(dock, machine):
-            slope = rise * min(at - dock, end - dock) // (end - dock)
-            if slope:
-                screen.put(rail - slope, at, '+' if (at + tick // 2) % 7 == 0 else '.', 'muted')
-        screen.put(rail - 2, left, '/|', 'violet')
-        screen.put(rail - 1, left, '+_', 'ice' if (i - tick // 3) % 6 == 0 else 'muted')
+        if raised:
+            aisle(screen, ground, dock + sw // 2, landing + sw // 2, machine - 1, rise, tick)
+            screen.put(rail - 1, dock - 2, f'+{i + 1}+', 'ice')
+            if depth >= sh + rise + 3:
+                lane = rail - depth
+                at = left + (depth + 1 if bay == 0 else 4)
+                screen.put(lane, at, 'o---o  / / /  o---o', 'muted')
+                screen.put(lane + 1, at, ' |=|           |=| ', 'dim')
+        screen.put(ground - 1, dock - 2, '/|', 'violet')
+        screen.put(ground, dock - 2, '+_', 'ice' if (i - tick // 3) % 6 == 0 else 'muted')
         small, tag, large = BAYS[i]
-        art = (small, '====') if compact else large
-        floor = rail - rise
+        art = (' _./', small + '\\', '+===+/') if compact and raised else (small, '====') if compact else large
+        floor = ground - rise + 1
         for row, text in enumerate(art, floor - len(art)):
             screen.put(row, machine, text, hue if row == floor - 2 else 'violet')
-        if floor - top >= 7:
-            screen.put(floor - 6, machine - 2, '/' + tag.rjust(6, '_') + '/|', 'heading')
-            screen.put(floor - 5, machine - 2, '|_______|/', 'muted')
-            screen.put(floor - 6, left + 2, '._' + '___.' * ((machine - left - 7) // 4), 'dim')
-            screen.put(floor - 5, left + 3, f'DOCK {i + 1:02}', 'muted')
-        if floor - top >= 10:
-            span = right - left - 4
-            screen.put(top + 2, left + 2, '.' + '_' * (span - 2) + '.', 'violet')
-            screen.put(top + 3, left + 1, '/ ' + ' : ' * ((span - 3) // 3) + ' /', 'dim')
-            screen.put(top + 3, left + 5 + (tick // 2 + i * 5) % (span - 7), '*', 'gold')
+        if raised:
+            screen.put(rail - 1, machine - 1, f'[{tag}]', hue)
         if state == 'working' and not walking and sx == end:
             screen.put(floor - 1, machine + 1, '*' if tick % 2 else '+', 'gold')
         for row, pixels in enumerate(sprite(i, state, tick if state in ('idle', 'working') else 0,

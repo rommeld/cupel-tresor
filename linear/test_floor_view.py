@@ -22,7 +22,8 @@ def plain(frame):
 class FloorViewTest(unittest.TestCase):
     def test_exact_printable_bounds_in_all_layouts(self):
         rows = [task(1, state='In Progress', worker='Worker-1'), task(2, state='Canceled')]
-        for w, h in ((80, 24), (103, 36), (213, 54), (48, 16), (36, 12), (11, 4), (1, 1), (0, 3), (10, 0)):
+        for w, h in ((80, 24), (72, 31), (103, 36), (90, 53), (213, 54), (48, 16), (36, 12), (11, 4),
+                     (1, 1), (0, 3), (10, 0)):
             for detail in (False, True):
                 with self.subTest(w=w, h=h, detail=detail):
                     frame = render(w, h, rows, 0, False, 7, detail=detail, message='Confirm\nnext\x1b', crew=CREW)
@@ -50,7 +51,7 @@ class FloorViewTest(unittest.TestCase):
         self.assertIn('Stale claim:', idle)
 
     def test_six_crew_stations_are_legible_without_color(self):
-        for w, h in ((79, 24), (103, 36), (210, 54)):
+        for w, h in ((79, 24), (103, 36), (140, 46), (210, 54)):
             with self.subTest(w=w, h=h):
                 lines = plain(render(w, h, [task(1)], 0, False, 0, crew=CREW))
                 deck = next(i for i, line in enumerate(lines) if 'REX CREW / LIVE' in line)
@@ -76,7 +77,7 @@ class FloorViewTest(unittest.TestCase):
             sw, sh = (5, 3) if compact else (7, 5)
             return (((glyphs[index], 'selected'),) * sw,) * sh
 
-        for w, h in ((79, 24), (103, 36), (210, 54)):
+        for w, h in ((79, 24), (103, 36), (140, 46), (210, 54)):
             with self.subTest(w=w, h=h), patch('floor_view.sprite', side_effect=silhouette):
                 positions = [[] for _ in NAMES]
                 crew = tuple(zip(NAMES, ('working', 'idle', 'working', 'waiting', 'offline', 'unknown')))
@@ -90,7 +91,7 @@ class FloorViewTest(unittest.TestCase):
                     for i, ((state, walking, facing), (_, expected)) in enumerate(zip(flags, crew)):
                         self.assertEqual(state, expected)
                         cells = [(x, y) for y, x, glyph in pixels if glyph == glyphs[i]]
-                        self.assertEqual(len(cells), 15 if h < 36 else 35)
+                        self.assertEqual(len(cells), 15 if h <= 36 else 35)
                         x, y = cells[0]
                         positions[i].append((x, y, walking, facing))
                 for i, path in enumerate(positions):
@@ -106,6 +107,20 @@ class FloorViewTest(unittest.TestCase):
                         self.assertGreater(len({y for _, y, _, _ in path}), 1)
                     self.assertTrue(all(abs(a[0] - b[0]) <= 2 and abs(a[1] - b[1]) <= 1
                                         for a, b in zip(path, path[1:])))
+
+    def test_platform_edges_and_side_faces_survive_animation(self):
+        for width, height in ((103, 36), (140, 46), (210, 54)):
+            for tick in range(0, 60, 3):
+                with self.subTest(width=width, height=height, tick=tick):
+                    lines = plain(render(width, height, [], 0, False, tick))
+                    self.assertEqual(sum(line.rstrip().endswith('+::/') for line in lines), 2)
+                    self.assertEqual(sum(line.rstrip().endswith('|:/') for line in lines), 2)
+                    sides = [(y, line.rindex('/:|')) for y, line in enumerate(lines) if line.rstrip().endswith('/:|')]
+                    self.assertGreaterEqual(len(sides), 8)
+                    self.assertTrue(all(b[0] != a[0] + 1 or b[1] == a[1] - 1 for a, b in zip(sides, sides[1:])))
+                    self.assertTrue(all(sum(f'[{bay}]' in line for line in lines) == 1
+                                        for bay in ('RELAY', 'FORGE', 'LIFT', 'DIAG', 'MILL', 'SCAN')))
+                    self.assertEqual(sum(line.count('[#]') for line in lines), 6)
 
     def test_space_keeps_the_current_animation_frame(self):
         controller = Controller(None, True)
