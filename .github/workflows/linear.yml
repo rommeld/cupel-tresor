@@ -9,6 +9,48 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - name: Install pinned quality tools
+        run: python3 -m pip install -r quality/requirements.txt
+      # Only the quality implementation is gated while baseline/policy work remains open.
+      # This also fails closed on a missing/wrong Ruff before tests could skip it.
+      - name: Check the quality implementation
+        run: |
+          git --version
+          python3 -I quality/check.py candidate --tree . --path quality/check.py --path quality/test_check.py
+      - name: Run the quality command suite
+        run: python3 -I -B -m unittest discover -s quality -p 'test_*.py' -v
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.11'
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Build the source-checkout launcher
+        run: cargo build
+      - name: Smoke-test the script and Rust launcher offline
+        run: |
+          ./cupel-tresor --help
+          ./cupel-tresor briefing
+          ./cupel-tresor demo
+          ./target/debug/cupel-tresor --help
+          ./target/debug/cupel-tresor briefing
+          ./target/debug/cupel-tresor demo
+
   test:
     runs-on: ubuntu-latest
     steps:
