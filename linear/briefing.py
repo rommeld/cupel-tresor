@@ -150,11 +150,7 @@ def briefing(path: Path) -> tuple[str, Path | None]:
     if available:
         queue = ('snapshot' if rows else 'empty') + (
             '; watch paused' if snapshot.paused else '; watch status unknown')
-        step = (f'Choose [t], then inspect {rows[0]["id"]}.' if rows else
-                'Choose [t], then add a scoped task.')
-    if revision == 'first commit needed before worker runs' and (
-            available or queue == 'not initialized'):
-        step = 'Create the first commit before running workers.'
+        step = 'Choose [t], then add a scoped task.'
     lines.append(f'Local queue: {queue}.')
 
     blocked = [row for row in rows if row['waiting'] or row['id'] in snapshot.held
@@ -166,6 +162,13 @@ def briefing(path: Path) -> tuple[str, Path | None]:
     candidates = [row['id'] for row in rows if row['state'] == 'Todo' and row['paths'] > 0
                   and row['id'] not in blocked_ids]
     review = [row['id'] for row in rows if row['state'] == 'In Review']
+    for group in (review, [row['id'] for row in blocked], now, candidates):
+        if group:
+            step = f'Use inspect {group[0]} in this checkout.'
+            break
+    if revision == 'first commit needed before worker runs' and (
+            available or queue == 'not initialized'):
+        step = 'Create the first commit before running workers.'
     empty = 'none' if available else 'unknown'
     lines += [f'Now: {_items(now) or empty}',
               f'Next: {_items(candidates) or empty}',

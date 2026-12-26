@@ -148,6 +148,31 @@ class BriefingTest(unittest.TestCase):
         self.assertNotIn('inspect LOCAL-', text)
         self.assertEqual(self.files(), before)
 
+    def test_inspect_guidance_prioritizes_active_work_not_first_row(self):
+        self.git('-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                 '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Fixture')
+        self.board()
+        closed = dict(id='LOCAL-1', state='Done', paths=1, waiting=[], worker='', outcome='')
+        rows = [closed,
+                closed | {'id': 'LOCAL-4', 'state': 'Todo'},
+                closed | {'id': 'LOCAL-3', 'state': 'In Progress'},
+                closed | {'id': 'LOCAL-2', 'state': 'Todo', 'waiting': ['LOCAL-3']},
+                closed | {'id': 'LOCAL-5', 'state': 'In Review'}]
+        for expected in ('LOCAL-5', 'LOCAL-2', 'LOCAL-3', 'LOCAL-4'):
+            with self.subTest(expected=expected), patch(
+                    'briefing.LocalData.read', return_value=Snapshot(rows, ((), None))):
+                text, _ = briefing(self.repo)
+                self.assertIn(f'Try next: Use inspect {expected} in this checkout.', text)
+                self.assertNotIn('Choose [t]', text)
+                self.assertNotIn(str(self.root), text)
+            rows.pop()
+        for remaining in (rows, []):
+            with self.subTest(rows=remaining), patch(
+                    'briefing.LocalData.read', return_value=Snapshot(remaining, ((), None))):
+                text, _ = briefing(self.repo)
+                self.assertIn('Try next: Choose [t], then add a scoped task.', text)
+                self.assertNotIn('inspect LOCAL-', text)
+
     def test_snapshot_categories_paused_held_stale_and_private_data(self):
         self.git('-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                  '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Fixture')
@@ -171,7 +196,7 @@ class BriefingTest(unittest.TestCase):
         self.assertIn('Blocked: LOCAL-2, LOCAL-5', text)
         self.assertIn('Needs review: LOCAL-4', text)
         self.assertIn('Safety: external limits/processes unknown; no live checks', text)
-        self.assertIn('Try next: Choose [t], then inspect LOCAL-1.', text)
+        self.assertIn('Try next: Use inspect LOCAL-4 in this checkout.', text)
         self.assertNotIn('confirmed checkout session', text)
         self.assertEqual(len(text.splitlines()), 10)
         self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
