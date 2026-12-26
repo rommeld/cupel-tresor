@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc" shape-rendering="crispEdges">
+  <title id="title">Cupel Tresor night shift</title>
+  <desc id="desc">An original pixel factory in dark navy, with amber windows and teal lights. Packages wait on a conveyor below the workshops. A small control tower marked M watches the floor.</desc>
+  <rect width="1200" height="360" fill="#0b1426"/>
+  <path d="M0 280H1200V360H0Z" fill="#101f32"/>
+  <g fill="#526b83">
+    <path d="M432 36h4v4h-4zM584 64h4v4h-4zM740 24h4v4h-4zM912 52h4v4h-4zM1148 104h4v4h-4zM64 140h4v4h-4zM336 96h4v4h-4z"/>
+    <path d="M826 76h4v12h-4zM822 80h12v4h-12z"/>
+  </g>
+  <path d="M1096 28h24v8h8v24h-8v8h-24v-8h-8V36h8z" fill="#f7d99a"/>
+  <path d="M1112 28h8v8h8v24h-16v-8h-8V36h8z" fill="#0b1426"/>
+  <g font-family="monospace" fill="#f5dfb6">
+    <text x="48" y="58" font-size="30" font-weight="bold">NIGHT SHIFT</text>
+    <text x="48" y="86" font-size="15" fill="#75cec4">CUPEL TRESOR / LOCAL TASK FLOOR</text>
+  </g>
+  <path d="M0 248h28v-40h40v40h32v-76h36v76h36v-28h48v28h40v-96h36v96h32v32H0zM1120 244h24v-72h32v72h24v36h-80z" fill="#17283d"/>
+  <path d="M360 178v-28h16v-16h32v16h16v28" fill="#253d51"/>
+  <path d="M376 134v-12h32v12" fill="#39556a"/>
+  <path d="M156 268V184l96-48v48l96-48v48l96-48v48h108v84z" fill="#243b50"/>
+  <path d="M156 184l96-48v48l96-48v48l96-48v48h108" fill="none" stroke="#587286" stroke-width="4"/>
+  <path d="M172 196h64v60h-64zM268 196h64v60h-64zM364 196h64v60h-64zM460 196h64v60h-64z" fill="#e9aa59"/>
+  <path d="M172 196h64v12h-64zM268 196h64v12h-64zM364 196h64v12h-64zM460 196h64v12h-64z" fill="#f7d99a"/>
+  <path d="M200 196h8v60h-8zM296 196h8v60h-8zM392 196h8v60h-8zM488 196h8v60h-8zM172 224h352v8H172z" fill="#243b50"/>
+  <path d="M552 196h284v72H552z" fill="#1b3044"/>
+  <path d="M568 208h252v48H568z" fill="#0b1426"/>
+  <path d="M584 224h44v8h-44zM584 240h28v4h-28zM648 224h44v8h-44zM712 224h44v8h-44zM776 224h28v8h-28z" fill="#75cec4"/>
+  <path d="M620 224h8v8h-8zM684 224h8v8h-8z" fill="#f7d99a"/>
+  <path d="M836 268V148h20V92h136v56h20v120z" fill="#2b465a"/>
+  <path d="M844 88h160v12H844zM836 144h176v12H836z" fill="#587286"/>
+  <path d="M868 108h112v28H868z" fill="#75cec4"/>
+  <path d="M900 108h8v28h-8zM940 108h8v28h-8z" fill="#1b3044"/>
+  <path d="M920 64h8v24h-8z" fill="#587286"/>
+  <path d="M916 56h16v8h-16z" fill="#75cec4"/>
+  <path d="M876 172h96v68h-96z" fill="#101f32"/>
+  <path d="M896 224v-36h8v8h8v8h8v-8h8v-8h8v36h-8v-20h-8v12h-8v-12h-8v20z" fill="#f7d99a"/>
+  <path d="M1028 268V160h8v108zM1012 156h40v8h-40z" fill="#587286"/>
+  <path d="M1016 164h32v8h-32z" fill="#f7d99a"/>
+  <path d="M1016 180h32l36 88H980z" fill="#e9aa59" opacity=".08"/>
+  <path d="M124 268h960v12H124z" fill="#39556a"/>
+  <path d="M124 280h960v28H124z" fill="#0b1426"/>
+  <path d="M132 284h944v4H132zM132 300h944v4H132z" fill="#526b83"/>
+  <path d="M152 288h12v12h-12zM216 288h12v12h-12zM280 288h12v12h-12zM344 288h12v12h-12zM408 288h12v12h-12zM472 288h12v12h-12zM536 288h12v12h-12zM600 288h12v12h-12zM664 288h12v12h-12zM728 288h12v12h-12zM792 288h12v12h-12zM856 288h12v12h-12zM920 288h12v12h-12zM984 288h12v12h-12zM1048 288h12v12h-12z" fill="#39556a"/>
+  <path d="M156 308h12v20h-12zM516 308h12v20h-12zM876 308h12v20h-12zM1040 308h12v20h-12z" fill="#39556a"/>
+  <path d="M244 232h48v36h-48zM576 240h40v28h-40zM740 228h56v40h-56zM1012 236h44v32h-44z" fill="#cb8b4b"/>
+  <path d="M244 232h48v8h-48zM576 240h40v8h-40zM740 228h56v8h-56zM1012 236h44v8h-44z" fill="#f1c783"/>
+  <path d="M264 232h8v16h-8zM592 240h8v12h-8zM764 228h8v16h-8zM1032 236h8v12h-8z" fill="#8e5e3b"/>
+  <path d="M272 252h12v8h-12zM776 252h12v8h-12zM1040 252h8v8h-8z" fill="#f5dfb6"/>
+  <path d="M48 324h40v4H48zM1112 324h40v4h-40z" fill="#75cec4"/>
+  <text x="600" y="342" text-anchor="middle" font-family="monospace" font-size="14" fill="#9eb4c6">PLAN · BUILD · REVIEW · ACCEPT</text>
+</svg>
