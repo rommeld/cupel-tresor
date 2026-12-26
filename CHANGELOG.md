@@ -1,11 +1,29 @@
 # Changelog
 
-Changes merged through `8300404`. These entries describe the merged code, not a packaged release.
+Changes merged through `ddd2bb0`, including PR #12. These entries describe merged code, not a packaged release. Planned work is separate in the [draft 0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md).
+
+## Source launcher and discovery
+
+- Start with `./cupel-tresor` for a read-only offline briefing. Interactive terminals offer checkout-specific Cupel sessions, an offline demo, a local task floor, and confirmed task creation. Use `--repo DIR` to select a checkout. Noninteractive discovery prints and exits without starting workers.
+- Inspect local queue state during discovery without opening SQLite for writes. Invalid Git layouts fail closed. Guided actions show the checkout before confirmation and warn that existing watchers can dispatch new tasks immediately.
+- PR #12 adds opt-in board reconstruction from an injected scoped reader and read-only startup limit observations. Neither helper starts a service or authorizes execution. Board reconstruction is not wired into default offline startup.
+
+## Snapshot quality checks
+
+- PR #12 adds read-only checks for staged blobs, exact revision differences, and explicitly scoped candidate files. The checker uses Python 3.11 or newer, Git 2.31 or newer for Git modes, and pinned Ruff 0.12.3.
+- Git reads deny network transports and lazy fetching. Index checks reject alternate indexes. Missing tools, unsafe paths, and incomplete inputs fail closed.
+- CI checks the quality foundation and source launcher. The source launcher also has a Cargo development forwarder. These changes do not install hooks or package a release.
+
+## Specialist workers and distribution
+
+- Assign local builder or triage roles. Triage requires sanitized logs and explicit implementation and regression test scopes. Validation rejects cosmetic-only fixes and requires paired failing and passing check reports.
+- Generate changelog drafts from merged Git history with `python3 linear/distribution.py`. Worker reports remain claims until independently verified.
 
 ## Local factory
 
 - Open the interactive factory floor with `python3 linear/local.py tui`. Browse and filter tasks, inspect dependencies, and see confirmed worker activity. Pause and resume require confirmation. Use `--demo` to explore without changing the local queue.
 - The factory floor now shows an overhead ASCII scene with raised workstations and animated conveyors. Use `--crew` to opt in to read-only status from local Rex, displayed separately from the local queue. Without available Rex status, the floor shows confirmed local claims instead. Demo crew activity is labeled as simulated.
+- Later floor updates add walking crew routes, procedural crew sprites, raised isometric decks, and compact labels that preserve worker numbers.
 - Run a factory in a trusted Git checkout without a Linear connection. The local queue persists across restarts. Inspect tasks and detached worktrees with `inspect`, or monitor the queue with `status --watch`.
 
 ## Linear factory
