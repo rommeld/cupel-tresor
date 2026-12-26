@@ -189,19 +189,28 @@ async def turn(binary, checkout, trajectory, prompt, cancelled):
                     await exchange
 
 
-def result(trajectory):
+def trajectory_answer(trajectory, *, max_answer=16000):
     file, _ = regular(trajectory)
     with file:
         limit = 16 * 1024 * 1024
         raw = file.read(limit + 1)
     if len(raw) > limit:
         raise WorkerError('Cupel produced an oversized local trajectory.')
-    data = json.loads(raw)
-    step = data['steps'][-1]
-    answer = step['message']
-    if (data['schema_version'] != 'ATIF-v1.7' or step['source'] != 'agent' or step.get('tool_calls')
-            or (step.get('extra') or {}).get('stop_reason') or not isinstance(answer, str) or len(answer) > 16000):
-        raise WorkerError('Cupel did not return a valid local task outcome.')
+    try:
+        data = json.loads(raw)
+        step = data['steps'][-1]
+        answer = step['message']
+        if (data['schema_version'] != 'ATIF-v1.7' or step['source'] != 'agent' or step.get('tool_calls')
+                or (step.get('extra') or {}).get('stop_reason') or not isinstance(answer, str)
+                or len(answer) > max_answer):
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise WorkerError('Cupel did not return a valid local task outcome.') from None
+    return answer
+
+
+def result(trajectory):
+    answer = trajectory_answer(trajectory)
     return answer, parse(answer, ())
 
 
