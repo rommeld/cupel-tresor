@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Repository-local Tresor entry point, including when invoked through a symlink."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'linear'))
+from start import main
+
+raise SystemExit(main())
