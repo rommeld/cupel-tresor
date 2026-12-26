@@ -2,12 +2,14 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from uuid import uuid4
 
+from briefing import briefing
 from factory_claims import Claims
 from linear_agent import Store
 import local
@@ -71,6 +73,26 @@ class LocalInspectTest(unittest.TestCase):
                          '(under Git common directory; present)\n')
         for value in (old, first, second, str(self.repo), 'private', 'secret', 'cost', 'prompt'):
             self.assertNotIn(value, output)
+
+    def test_missing_dependency_from_committed_briefing_is_inspectable(self):
+        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Test',
+                        '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null',
+                        'commit', '--allow-empty', '-qm', 'Fixture'], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        first = self.board.add('private-first', ['first.txt'])
+        issue = self.board.add('private-title', ['second.txt'], [first])
+        missing = 'private-missing-\x1b[31m-' + str(uuid4())
+        self.store.save('UPDATE local_issue SET blockers=? WHERE issue=?',
+                        json.dumps([first, missing]), issue)
+        text, repo = briefing(self.repo)
+        self.assertEqual(repo, self.repo.resolve())
+        self.assertIn('Blocked: LOCAL-2', text)
+        self.assertIn('Try next: Use inspect LOCAL-2 in this checkout.', text)
+        output = self.inspect('LOCAL-2')
+        self.assertIn('Dependencies: LOCAL-1, missing dependency\n', output)
+        self.assertIn('Latest outcome: none\n', output)
+        for value in (missing, first, issue, 'private', '\x1b', str(self.repo)):
+            self.assertNotIn(value, text + output)
 
     def test_active_run_precedes_previous_result_and_missing_worktree(self):
         issue = self.board.add('private-title', ['alpha.txt'])

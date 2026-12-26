@@ -184,7 +184,8 @@ def inspect(shift, reference):
     print(card['identifier'], card['state'])
     print('Role:', assignment(shift.board, issue)[0])
     print('Paths:', ', '.join(map(display_path, scopes[issue])))
-    print('Dependencies:', ', '.join(cards[dep]['identifier'] for dep in card['blockers']) or 'none')
+    print('Dependencies:', ', '.join(cards[dep]['identifier'] if dep in cards else 'missing dependency'
+                                    for dep in card['blockers']) or 'none')
     latest = shift.latest(issue)
     print('Latest outcome:', latest['outcome'] if latest else 'none')
     run = next((row for row in shift.claims.active() if row['issue'] == issue), None) or latest
