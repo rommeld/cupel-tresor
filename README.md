@@ -4,6 +4,8 @@
 
 A local-first software factory. Tresor coordinates Cupel workers through a local SQLite task queue. You approve the work, review the changes, and decide what ships. Local coordination needs no account or Linear connection.
 
+Version `0.2.0` is a source-checkout developer preview, not a tagged or published package.
+
 ## Try it offline
 
 Start in your complete Tresor source checkout with Python 3.11 or newer and Git. The launcher needs no third-party Python packages. Keep the adjacent `linear/` directory; copying the executable alone is not enough.
@@ -51,7 +53,7 @@ Trust the selected checkout, its instructions, the CLI, and your configured mode
 and services. Cupel executes unsandboxed commands. Model use can send task input
 and repository content to configured services. Do not supply credentials or secrets.
 
-Read the [merged changelog](CHANGELOG.md) for changes through `ddd2bb0`, including PR #12. The local planner in this checkout is described in the [draft 0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md).
+Read the [merged changelog](CHANGELOG.md) for changes through `4defa49`, including PR #14. The [0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md) describe the merged local planner and preview limitations.
 
 ## Plan a local goal
 
@@ -112,8 +114,8 @@ The bridge and scheduler have local test coverage; the full workflow still needs
 
 ## Snapshot quality checks
 
-Hook, factory, and CI callers can share this read-only entry point from a **trusted
-checkout** (no hook or CI wiring is installed here):
+Run this read-only entry point from a trusted checkout. CI checks the quality
+implementation and tests; no hooks or factory integration are installed.
 
 ```sh
 python3 -I /trusted/tresor/quality/check.py --repo /path/to/repo index
@@ -150,8 +152,7 @@ Ruff settings, ignore files, and `RUFF_*`/`GIT_*` environment overrides are not
 used (except the explicit `GIT_INDEX_FILE` rejection above). This is a changed-file
 gate, not a whole-repo cleanup or a Python 3.11 runtime compatibility proof.
 Existing lint directives in source still apply.
-Comments and secret detection are **not implemented**; those rules, installation,
-hook/CI wiring, and factory integration are follow-up work.
+Comment checks and secret detection are not implemented.
 
 Exit statuses: **0** pass (including an explicitly reported zero-file scope),
 **1** rule violations, **2** incomplete check/tool/input error. Diagnostics show

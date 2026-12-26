@@ -1,6 +1,6 @@
-# Draft 0.2.0 preview release notes
+# 0.2.0 source-checkout developer preview
 
-This is a release preparation draft, not a published release. No version bump, tag, or package publication is included. The [changelog](CHANGELOG.md) records merged changes through `ddd2bb0`, including PR #12.
+The Cargo package version is `0.2.0`. This is a source-checkout developer preview, not a tagged or published package. The [changelog](CHANGELOG.md) records merged changes through `4defa49`, including PR #14.
 
 ## Run this source checkout
 
@@ -20,7 +20,7 @@ Install and configure Cupel separately before starting model sessions or workers
 
 ## Local planner in this checkout
 
-This checkout includes `plan` and the `[p]` launcher choice. These draft notes do not claim a merge or release beyond `ddd2bb0`.
+PR #13 merged `plan` and the `[p]` launcher choice, with an offline rehearsal of approval, worker execution, review, integration, and acceptance through a fake Cupel boundary. The rehearsal is not a live model trial.
 
 ```sh
 	./cupel-tresor --repo /path/to/project plan
