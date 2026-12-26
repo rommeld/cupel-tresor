@@ -1,41 +1,47 @@
 # Cupel Tresor
 
-Tresor coordinates Cupel workers in a local SQLite task queue. You approve work, review changes, and decide what ships. Local coordination needs no account or Linear connection.
+![A pixel-art factory on the night shift: amber workshop windows, teal status lights, packages on a conveyor, and a small Magnus control tower under the moon.](docs/night-shift.svg)
 
-The [merged changelog](CHANGELOG.md) covers changes through `ddd2bb0`, including PR #12. This checkout also includes the local planner described in the [draft 0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md).
+A local-first software factory. Tresor coordinates Cupel workers through a local SQLite task queue. You approve the work, review the changes, and decide what ships. Local coordination needs no account or Linear connection.
 
-Start with Python 3.11 or newer and Git. The launcher needs no Python dependencies.
+## Try it offline
+
+Start in your complete Tresor source checkout with Python 3.11 or newer and Git. The launcher needs no third-party Python packages. Keep the adjacent `linear/` directory; copying the executable alone is not enough.
+
+Read the project briefing, then run the offline demo. Neither command starts a model or changes your local queue.
 
 ```sh
-	./cupel-tresor
 	./cupel-tresor briefing
 	./cupel-tresor demo
+```
+
+The demo runs two independent sky-map checks with scripted workers. After simulated human acceptance, the combined check can start. It uses temporary fixture state, not your local queue.
+
+For an interactive view of the simulated factory floor, run this in a terminal:
+
+```sh
 	./cupel-tresor tui --demo
 ```
 
-No arguments prints a read-only project briefing. In an interactive terminal it
-offers a local planner, a Cupel session, an offline demo, the local task floor,
-or a guided first task. The Cupel session starts Magnus in Tresor or generic Cupel elsewhere. Outside
-Git it offers the demo; use `--repo DIR` to select a checkout. An invalid checkout
-never falls back to the current directory for the guided floor. Non-TTY use only
-prints and exits. The guide shows the checkout before `TRUST` or `CREATE`; verify
-it before confirming. Task creation shows the command first. **An existing watcher
-may dispatch newly created tasks immediately. Queue preview is not a dry run for
-running watchers; stop them first if needed.** The demo uses temporary fixture
-state, not your local queue.
+## Choose your next step
+
+Run `./cupel-tresor` without arguments for a read-only briefing. In an interactive terminal, it also offers a local planner, a Cupel session, the offline demo, the local task floor, or a guided first task. Non-TTY use prints and exits. The Cupel session starts Magnus in Tresor or generic Cupel elsewhere.
+
+Outside Git, the launcher offers the demo. Use `--repo DIR` to select a checkout. An invalid checkout never falls back to the current directory for the guided floor.
+
+The guide shows the checkout before `TRUST` or `CREATE`. Verify the checkout before confirming. Task creation shows the command first. **An existing watcher may dispatch newly created tasks immediately. Queue preview is not a dry run for running watchers; stop them first if needed.**
 
 Use the executable's absolute path from anywhere, or create a symlink in a
 directory already on your PATH; no installation or global edits are required.
-Keep the complete Tresor source checkout. The launcher loads its adjacent `linear/` files;
-copying the executable alone is not enough. It inspects your current directory. Use
+The launcher inspects your current directory. Use
 `cupel-tresor --repo DIR briefing` to select another checkout. `cargo run -- ARGS`
 is a development forwarder to the same entry point, preserving arguments/status.
 
 For this shell session only (replace the path with your Tresor checkout):
 
 ```sh
-export PATH="/absolute/path/to/cupel-tresor:$PATH"
-cupel-tresor --repo /path/to/project briefing
+	export PATH="/absolute/path/to/cupel-tresor:$PATH"
+	cupel-tresor --repo /path/to/project briefing
 ```
 
 Queue storage, briefing, and the offline demo do not require a model account.
@@ -44,6 +50,8 @@ For model sessions and workers, install and configure the Cupel CLI separately.
 Trust the selected checkout, its instructions, the CLI, and your configured model
 and services. Cupel executes unsandboxed commands. Model use can send task input
 and repository content to configured services. Do not supply credentials or secrets.
+
+Read the [merged changelog](CHANGELOG.md) for changes through `ddd2bb0`, including PR #12. The local planner in this checkout is described in the [draft 0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md).
 
 ## Plan a local goal
 
