@@ -1,6 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from copy import deepcopy
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from types import SimpleNamespace
@@ -8,9 +11,20 @@ import unittest
 
 from factory import Shift
 from factory_claims import Claims
+from factory_plan import parse_plan
 from linear_agent import Store
 from linear_agent_worker import WorkerError
+from local import LocalShift
 from local_board import LocalBoard
+
+
+def plan_tasks():
+    tasks = [dict(key=key, title=f'Build {key}', description=f'Implement {key}.\nAcceptance test: Check {key}.',
+                  priority=priority, milestone='00000000-0000-0000-0000-000000000001',
+                  paths=[f'src/{key}.py'], depends_on=dependencies)
+             for key, priority, dependencies in [('second', 3, ['first']), ('first', 1, [])]]
+    return parse_plan(json.dumps(dict(repo='local/repo', tasks=tasks)), 'local/repo',
+                      ['00000000-0000-0000-0000-000000000001'])
 
 
 class LocalBoardTest(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +113,136 @@ class LocalBoardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.board.scopes(), {})
         issue = self.board.add('Task', ['docs/.github'])
         self.assertEqual(self.board.scopes(), {issue: ['docs/.github']})
+
+    def test_plan_persists_scopes_dependencies_and_worker_context(self):
+        manual = self.board.add('Existing task', ['docs'])
+        tasks = plan_tasks()
+        refs = self.board.add_plan('Make the fixture useful', tasks)
+        self.assertEqual(set(refs), {'first', 'second'})
+        board = LocalBoard(Store(self.store.path), 'demo')
+        first, second = (board.resolve(refs[key]) for key in ('first', 'second'))
+        cards = board.read()
+        self.assertEqual(cards[second]['blockers'], [first])
+        self.assertEqual(cards[first]['blockers'], [])
+        self.assertEqual(cards[first]['priority'], 1)
+        self.assertEqual(cards[second]['priority'], 3)
+        self.assertEqual(cards[manual]['description'], 'Existing task')
+        self.assertEqual(cards[manual]['priority'], 2)
+        self.assertEqual(board.scopes(), {manual: ['docs'], first: ['src/first.py'], second: ['src/second.py']})
+        for issue in (first, second):
+            self.assertEqual(board.assignment(issue), ('builder', ''))
+            self.assertEqual(cards[issue]['state'], 'Todo')
+            self.assertEqual(cards[issue]['parent'], board.goal)
+            self.assertEqual(cards[issue]['milestone'], board.milestones[0])
+        runner = SimpleNamespace(repos={'local/repo': {}}, revision=lambda _: 'a' * 40)
+        shift = LocalShift(board, Claims(board.store, board.project), runner, self.root,
+                           dict(goal=board.goal, repository='local/repo', tasks=board.scopes(), turn_limit=2))
+        prompt = shift.prompt(cards[first], cards)
+        self.assertIn('Make the fixture useful', prompt)
+        self.assertIn('Implement first.', prompt)
+        self.assertIn('Acceptance test: Check first.', prompt)
+        self.assertIn('src/first.py', prompt)
+        self.assertEqual(tasks, plan_tasks())
+
+    def test_plan_retry_race_preserves_existing_work(self):
+        start = Barrier(8, timeout=5)
+
+        def admit(_):
+            board = LocalBoard(self.store, 'demo')
+            start.wait()
+            return board.add_plan('Shared goal', plan_tasks())
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(admit, range(8)))
+        self.assertTrue(all(result == results[0] for result in results))
+        refs = results[0]
+        first = self.board.resolve(refs['first'])
+        self.board.transition(first, 'Todo', 'In Progress')
+        self.board.comment(first, 'Work started', 'started')
+        self.assertEqual(self.board.add_plan('Shared goal', list(reversed(plan_tasks()))), refs)
+        changed = plan_tasks()
+        changed[0]['title'] = 'Different work'
+        changed.append(dict(changed[0], key='third', depends_on=[]))
+        with self.assertRaises(WorkerError):
+            self.board.add_plan('Shared goal', changed)
+        cards = self.board.read()
+        self.assertEqual(len(cards), 3)
+        self.assertEqual(cards[first]['state'], 'In Progress')
+        self.assertEqual(cards[first]['comments'], ['Work started'])
+        self.assertEqual(cards[self.board.resolve(refs['second'])]['title'], 'Build second')
+        other = LocalBoard(self.store, 'other')
+        other.add_plan('Shared goal', plan_tasks())
+        self.assertEqual(len(other.scopes()), 2)
+
+    def test_plan_boundary_revalidates_schema_and_graph(self):
+        variants = [dict(paths=['../escape']), dict(paths=['src/*.py']), dict(paths=['nested/.GiT/config']),
+                    dict(depends_on=['missing']), dict(depends_on=['second']), dict(priority=True),
+                    dict(description='No acceptance'), dict(milestone=self.board.milestones[0]), dict(extra=True)]
+        for change in variants:
+            tasks = deepcopy(plan_tasks())
+            tasks[1].update(change)
+            with self.subTest(change=change), self.assertRaises(WorkerError):
+                self.board.add_plan('Goal', tasks)
+        for goal in ('', '  ', None):
+            with self.subTest(goal=goal), self.assertRaises(WorkerError):
+                self.board.add_plan(goal, plan_tasks())
+        self.assertEqual(self.board.add_plan('Nothing new', []), {})
+        self.assertEqual(self.board.scopes(), {})
+
+    def test_plan_database_failure_rolls_back_whole_admission(self):
+        manual = self.board.add('Existing task', ['docs'])
+        with self.store.db() as db:
+            db.execute("""CREATE TRIGGER reject_second BEFORE INSERT ON local_issue
+                          WHEN NEW.title='Build second'
+                          BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.board.add_plan('Atomic goal', list(reversed(plan_tasks())))
+        self.assertEqual(self.board.scopes(), {manual: ['docs']})
+        self.assertEqual(len(self.board.read()), 2)
+        with self.store.db() as db:
+            db.execute('DROP TRIGGER reject_second')
+        refs = self.board.add_plan('Atomic goal', plan_tasks())
+        self.assertEqual(set(refs.values()), {'LOCAL-2', 'LOCAL-3'})
+        self.assertEqual(len(self.board.read()), 4)
+
+    def test_plan_rejects_oversized_mandatory_context_atomically(self):
+        manual = self.board.add('Existing task', ['docs'])
+        tasks = plan_tasks()
+        # The valid task is visited first, so rejection must roll back any writes.
+        tasks[1]['description'] = 'x' * 25000 + '\nAcceptance test: passes.'
+        with self.assertRaisesRegex(WorkerError, 'Mandatory worker context'):
+            self.board.add_plan('Goal', tasks)
+        self.assertEqual(self.board.scopes(), {manual: ['docs']})
+        with self.store.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM local_plan_task').fetchone()[0], 0)
+        # Do not impose a new global description cap: valid large contexts still fit.
+        tasks[1]['description'] = 'x' * 22000 + '\nAcceptance test: passes.'
+        self.assertEqual(set(self.board.add_plan('Goal', tasks)), {'first', 'second'})
+
+    def test_plan_is_not_partially_visible_to_watchers(self):
+        observations = []
+
+        def observe():
+            observations.append((self.board.read(), self.board.scopes()))
+            return 0
+
+        class ObservedStore(Store):
+            @contextmanager
+            def db(self):
+                with super().db() as db:
+                    db.create_function('observe_plan', 0, observe)
+                    yield db
+
+        writer = LocalBoard(ObservedStore(self.store.path), 'demo')
+        with writer.store.db() as db:
+            db.execute('''CREATE TRIGGER observe_insert AFTER INSERT ON local_issue
+                          WHEN NEW.number>0 BEGIN SELECT observe_plan(); END''')
+        before = self.board.read()
+        writer.add_plan('Visible together', plan_tasks())
+        self.assertEqual(observations, [(before, {}), (before, {})])
+        self.assertEqual(len(self.board.scopes()), 2)
+        for issue in self.board.scopes():
+            self.assertIn('Visible together', self.board.read()[issue]['description'])
 
     def test_isolation_and_dependency_guards(self):
         other = LocalBoard(self.store, 'other')

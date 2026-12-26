@@ -117,6 +117,7 @@ def guided(repo):
     else:
         session = 'Start Magnus in Tresor' if repo.resolve() == ROOT else 'Start Cupel planning in this checkout'
         print(f'[m] {session}')
+        print('[p] Plan one local goal with Cupel')
         print('[d] Offline demo  [f] Local task floor  [t] Create a local task  [q] Quit (default)')
     choice = input('Choose: ').strip().lower()
     if choice in ('', 'q', 'quit'):
@@ -132,11 +133,17 @@ def guided(repo):
         return local(repo, ['tui'])
     if choice == 't':
         return first_task(repo)
+    if choice == 'p':
+        return command('plan', repo, [])
     print('No action taken. Run cupel-tresor again to choose an option.')
     return 0
 
 
 def command(verb, repo, arguments):
+    if verb == 'plan':
+        from local_plan import plan
+
+        return plan(repo)
     if verb == 'demo':
         import asyncio
         from demo import demo
@@ -158,10 +165,10 @@ def main(argv=None):
                'and --turn-limit N. Discovery starts no workers or services. Existing '
                'watchers may dispatch new tasks.')
     parser.add_argument('--repo', type=Path, default=Path.cwd(), help='Checkout to inspect (default: current directory).')
-    parser.add_argument('command', nargs='?', choices=('briefing', 'demo', 'tui', *LOCAL))
+    parser.add_argument('command', nargs='?', choices=('briefing', 'demo', 'plan', 'tui', *LOCAL))
     parser.add_argument('arguments', nargs=argparse.REMAINDER, help='Arguments for the local command; COMMAND --help for details.')
     args = parser.parse_args(argv)
-    if args.command in (None, 'briefing', 'demo') and args.arguments:
+    if args.command in (None, 'briefing', 'demo', 'plan') and args.arguments:
         parser.error('This command takes no additional arguments.')
     try:
         if args.command in (None, 'briefing'):
