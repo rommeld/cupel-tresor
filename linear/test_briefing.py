@@ -1,14 +1,17 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from briefing import PROJECT, briefing
 from factory_claims import Claims
-from floor import Snapshot
+from floor import LocalData, Snapshot
 from linear_agent import Store
 from local_board import LocalBoard
 
@@ -43,16 +46,13 @@ class BriefingTest(unittest.TestCase):
         self.assertIn('Next: LOCAL-1\n', text)
         self.assertIn('Blocked: LOCAL-2, LOCAL-3, LOCAL-4, LOCAL-5', text)
 
-    def test_identity_requires_confirmation_and_terminal(self):
+    def test_identity_is_never_exposed(self):
         self.repo = self.repo.rename(self.root / 'private\x1b[31m name')
-        for trusted, terminal in ((False, False), (False, True), (True, False), (True, True)):
-            with self.subTest(trusted=trusted, terminal=terminal), patch(
-                    'briefing.sys.stdout.isatty', return_value=terminal):
-                text, _ = briefing(self.repo, trusted_session=trusted)
-            self.assertEqual('private__31m_name' in text, trusted and terminal)
-            self.assertNotIn('\x1b', text)
-            self.assertNotIn(str(self.root), text)
-            self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+        text, _ = briefing(self.repo)
+        self.assertNotIn('private', text)
+        self.assertNotIn('\x1b', text)
+        self.assertNotIn(str(self.root), text)
+        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
 
     def test_committed_head_and_packed_refs_without_executing_repo(self):
         self.git('-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
@@ -67,7 +67,7 @@ class BriefingTest(unittest.TestCase):
             self.assertIn('HEAD ' + head, text)
             self.assertNotIn('first commit', text)
             self.assertNotIn('preview', text)
-            self.assertIn('Try next: Add a scoped task', text)
+            self.assertIn('Try next: Choose [t], then add a scoped task.', text)
             self.assertEqual(self.files(), before)
 
     def test_present_but_unreadable_or_unsafe_state_is_not_first_run(self):
@@ -131,8 +131,7 @@ class BriefingTest(unittest.TestCase):
                 self.assertIn('Repository: checkout missing', text)
                 self.assertNotIn("add 'Task'", text)
                 self.assertNotIn('preview', text)
-                self.assertNotIn('--repo', text)
-                self.assertIn('Try next: Select an existing Git checkout', text)
+                self.assertIn('Try next: Use --repo DIR', text)
         other = self.root / 'other'
         other.mkdir()
         for pointer in ('bad', 'gitdir: missing', 'gitdir: ' + 'x' * 5000):
@@ -150,6 +149,8 @@ class BriefingTest(unittest.TestCase):
         self.assertEqual(self.files(), before)
 
     def test_snapshot_categories_paused_held_stale_and_private_data(self):
+        self.git('-C', str(self.repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                 '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Fixture')
         store, board = self.board()
         first = board.add('SECRET TITLE\x1b[31m', ['secret/path'])
         board.add('Private blocked', ['other'], [first])
@@ -169,7 +170,9 @@ class BriefingTest(unittest.TestCase):
         self.assertIn('Next: LOCAL-1', text)
         self.assertIn('Blocked: LOCAL-2, LOCAL-5', text)
         self.assertIn('Needs review: LOCAL-4', text)
-        self.assertIn('Safety: local snapshot only; no live checks', text)
+        self.assertIn('Safety: external limits/processes unknown; no live checks', text)
+        self.assertIn('Try next: Choose [t], then inspect LOCAL-1.', text)
+        self.assertNotIn('confirmed checkout session', text)
         self.assertEqual(len(text.splitlines()), 10)
         self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
         for private in ('SECRET', 'secret/path', str(self.root), '\x1b', 'Private'):
@@ -199,17 +202,80 @@ class BriefingTest(unittest.TestCase):
         store.path.parent.chmod(0o755)
         self.assertIn('unreadable or unsafe (not verified empty)', briefing(self.repo)[0])
 
-    def test_reads_committed_wal_without_changing_files_or_waiting_for_writer(self):
+    def test_fresh_committed_wal_is_unavailable_without_touching_files(self):
         store, board = self.board()
         issue = board.add('Private', ['src'])
         with store.db() as writer:
-            writer.execute('BEGIN IMMEDIATE')
             writer.execute('UPDATE local_issue SET state=? WHERE issue=?', ('In Progress', issue))
+            writer.commit()
             before = self.files()
+            stamps = {p: (p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                      for p in store.path.parent.iterdir()}
             text, _ = briefing(self.repo)
-            self.assertIn('Now: none', text)
-            self.assertIn('Next: LOCAL-1', text)
             self.assertEqual(self.files(), before)
+            self.assertEqual({p: (p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                              for p in store.path.parent.iterdir()}, stamps)
+            self.assertIn('Now: unknown', text)
+            self.assertIn('Local queue: unreadable or unsafe (not verified empty)', text)
+            self.assertNotIn('LOCAL-1', text)
+
+    def test_idle_read_is_immutable_and_wal_appearance_is_not_current(self):
+        store, _ = self.board()
+        connect = sqlite3.connect
+        with patch('floor.sqlite3.connect', wraps=connect) as opened:
+            text, _ = briefing(self.repo)
+        self.assertIn('Local queue: empty', text)
+        self.assertIn('immutable=1', opened.call_args.args[0])
+
+        read_rows = LocalData.rows
+
+        def wal_appears(source, db):
+            rows = read_rows(source, db)
+            store.path.with_name('local.sqlite3-wal').touch()
+            return rows
+
+        with patch('floor.LocalData.rows', wal_appears):
+            text, _ = briefing(self.repo)
+        self.assertIn('Now: unknown', text)
+        self.assertNotIn('Local queue: empty', text)
+
+    def test_wal_appearing_after_initial_check_is_not_current(self):
+        store, _ = self.board()
+        wal = store.path.with_name('local.sqlite3-wal')
+        lexists = os.path.lexists
+
+        def appears(path):
+            if not wal.exists():
+                wal.touch()
+                return False
+            return lexists(path)
+
+        with patch('floor.os.path.lexists', side_effect=appears):
+            text, _ = briefing(self.repo)
+        self.assertIn('Now: unknown', text)
+        self.assertNotIn('Local queue: empty', text)
+
+    def test_nonregular_git_metadata_returns_unknown_promptly(self):
+        gitdir = self.repo / '.git'
+        (gitdir / 'HEAD').write_text('ref: refs/heads/main\n')
+        for relative in ('refs/heads/main', 'packed-refs'):
+            for kind in ('fifo', 'directory'):
+                with self.subTest(relative=relative, kind=kind):
+                    path = gitdir / relative
+                    if kind == 'fifo':
+                        os.mkfifo(path)
+                    else:
+                        path.mkdir()
+                    try:
+                        result = subprocess.run(
+                            [sys.executable, '-c',
+                             'from pathlib import Path; from briefing import briefing; '
+                             'import sys; print(briefing(Path(sys.argv[1]))[0])', str(self.repo)],
+                            cwd=Path(__file__).parent, capture_output=True, text=True,
+                            timeout=2, check=True)
+                        self.assertIn('HEAD unknown', result.stdout)
+                    finally:
+                        path.rmdir() if kind == 'directory' else path.unlink()
 
     def test_malformed_dependencies_are_unavailable_not_empty(self):
         store, board = self.board()
