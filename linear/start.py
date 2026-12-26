@@ -37,16 +37,15 @@ def show_briefing(path):
 
 
 def confirm_checkout(repo):
+    from briefing import _checkout
+
     if repo is None:
         print('Select a Git checkout with --repo DIR, or choose the offline demo.')
         return None
-    try:
-        root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=repo,
-                                       stderr=subprocess.DEVNULL, text=True)
-    except (OSError, subprocess.CalledProcessError):
+    checkout, _ = _checkout(repo)
+    if checkout is None or checkout != repo.resolve():
         print('Not a Git checkout. Select --repo DIR, or choose the offline demo.')
         return None
-    checkout = Path(root.removesuffix('\n')).resolve()
     print('Selected checkout:', ascii(str(checkout)))
     print('Confirm this is the checkout you intend to use before continuing.')
     return checkout
@@ -66,6 +65,7 @@ def start_session(repo):
     if binary is None:
         print('Cupel CLI not found. Install/configure Cupel separately, then retry from this terminal.')
         return 1
+    binary = str(Path(binary).resolve())
     if tresor:
         print('Starting Cupel in Tresor; AGENTS.md assigns Magnus as the default lead.', flush=True)
     else:

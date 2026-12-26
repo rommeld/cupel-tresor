@@ -1,6 +1,6 @@
 """Offline entry-point tests; briefing's implementation is tested by its owner."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -12,18 +12,28 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from briefing import _checkout
 import start
 
 
 class StartTests(unittest.TestCase):
     def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        repo = Path(self.directory.name).resolve()
+        (repo / '.git').mkdir()
+        (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+        root = patch('start.ROOT', repo)
+        root.start()
+        self.addCleanup(root.stop)
         self.output = io.StringIO()
         self.stdout = redirect_stdout(self.output)
         self.stderr = redirect_stderr(self.output)
         self.stdout.__enter__()
         self.stderr.__enter__()
         self.briefing = Mock(return_value=('Read-only briefing', start.ROOT))
-        self.module = patch.dict(sys.modules, briefing=SimpleNamespace(briefing=self.briefing))
+        self.module = patch.dict(sys.modules, briefing=SimpleNamespace(
+            briefing=self.briefing, _checkout=_checkout))
         self.module.start()
 
     def tearDown(self):
@@ -39,34 +49,24 @@ class StartTests(unittest.TestCase):
                 patch('builtins.input', side_effect=answers):
             return start.main([])
 
-    def cupel_run(self, status):
-        real_run = subprocess.run
-
-        def run(arguments, **kwargs):
-            if arguments[0] == 'git':
-                return real_run(arguments, **kwargs)
-            return SimpleNamespace(returncode=status)
-
-        return patch('start.subprocess.run', side_effect=run)
-
     def test_eof_and_interrupt_safe_at_menu(self):
         self.assertEqual(self.run_guided([EOFError]), 0)
         self.assertEqual(self.run_guided([KeyboardInterrupt]), 130)
 
     def test_trust_is_required_before_cupel(self):
-        with patch('start.subprocess.run', wraps=subprocess.run) as run, patch('start.shutil.which') as which:
+        with patch('start.subprocess.Popen') as popen, patch('start.shutil.which') as which:
             self.assertEqual(self.run_guided(['m', 'yes']), 0)
-        self.assertEqual([call.args[0][0] for call in run.call_args_list], ['git'])
+        popen.assert_not_called()
         which.assert_not_called()
 
     def test_eof_at_trust_never_launches(self):
-        with patch('start.subprocess.run', wraps=subprocess.run) as run:
+        with patch('start.subprocess.Popen') as popen:
             self.assertEqual(self.run_guided(['m', EOFError]), 0)
-        self.assertEqual([call.args[0][0] for call in run.call_args_list], ['git'])
+        popen.assert_not_called()
 
     def test_real_interactive_cupel_inherits_terminal_and_preserves_status(self):
         with patch('start.shutil.which', return_value='/trusted/cupel'), \
-                self.cupel_run(7) as run:
+                patch('start.subprocess.run', return_value=SimpleNamespace(returncode=7)) as run:
             self.assertEqual(self.run_guided(['m', 'TRUST']), 7)
         self.assertEqual(run.call_args, unittest.mock.call(['/trusted/cupel'], cwd=start.ROOT))
         self.assertIn('default lead', self.output.getvalue())
@@ -82,7 +82,7 @@ class StartTests(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(repo)], check=True)
             self.briefing.return_value = ('Foreign checkout', repo)
             with patch('start.shutil.which', return_value='/trusted/cupel'), \
-                    self.cupel_run(0) as run:
+                    patch('start.subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
                 self.assertEqual(self.run_guided(['m', 'TRUST']), 0)
             self.assertEqual(run.call_args, unittest.mock.call(['/trusted/cupel'], cwd=repo))
         self.assertIn('Selected checkout: ' + ascii(str(repo)), self.output.getvalue())
@@ -124,9 +124,11 @@ class StartTests(unittest.TestCase):
 
     def test_cancel_or_eof_at_create_never_writes(self):
         for answer in ('yes', EOFError):
-            with self.subTest(answer=answer), patch('start.local') as local:
+            with self.subTest(answer=answer), patch('start.local') as local, \
+                    patch('start.subprocess.Popen') as popen:
                 self.assertEqual(self.run_guided(['t', 'Test parser', 'src/main.rs', answer]), 0)
                 local.assert_not_called()
+                popen.assert_not_called()
 
     def test_invalid_task_scopes_never_write(self):
         for path in ('', '.', '..', '../secret', '/absolute', '.git/config', 'a/../b', 'a//b', '\x1b[2J'):
@@ -164,6 +166,15 @@ class StartTests(unittest.TestCase):
             self.assertEqual(start.first_task(Path(directory)), 1)
         prompt.assert_not_called()
 
+    def test_changed_checkout_cannot_reach_trust_or_create(self):
+        nested = start.ROOT / 'nested'
+        nested.mkdir()
+        with patch('builtins.input') as prompt, patch('start.subprocess.Popen') as popen:
+            self.assertEqual(start.start_session(nested), 1)
+            self.assertEqual(start.first_task(nested), 1)
+        prompt.assert_not_called()
+        popen.assert_not_called()
+
     def test_identity_and_title_cannot_print_terminal_controls(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / 'repo\x1b[2J'
@@ -190,9 +201,45 @@ class ExecutableTests(unittest.TestCase):
         return subprocess.run([str(self.link), *args], cwd=cwd or self.repo,
                               input='', capture_output=True, text=True, timeout=10)
 
-    def require_briefing(self):
-        if not (start.ROOT / 'linear' / 'briefing.py').exists():
-            self.skipTest('Run after lead integrates Lin\'s linear/briefing.py')
+    def executable(self, path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!{sys.executable}\n{body}\n')
+        path.chmod(0o755)
+
+    def test_real_cancellation_never_executes_relative_path_git(self):
+        marker = self.repo / 'git-executed'
+        self.executable(self.repo / 'bin' / 'git',
+                        f'from pathlib import Path\nPath({str(marker)!r}).touch()\n'
+                        f'print({str(self.repo)!r})')
+        with chdir(self.repo), patch.dict(os.environ, PATH='bin'), \
+                redirect_stdout(io.StringIO()):
+            for action, answers in ((start.start_session, ['']),
+                                    (start.start_session, [EOFError]),
+                                    (start.first_task, ['Task', 'src', '']),
+                                    (start.first_task, ['Task', 'src', EOFError])):
+                with self.subTest(action=action.__name__, answers=answers), \
+                        patch('builtins.input', side_effect=answers):
+                    marker.unlink(missing_ok=True)
+                    try:
+                        self.assertEqual(action(self.repo), 0)
+                    except EOFError:
+                        pass  # main handles EOF; neither direct action may execute Git.
+                    self.assertFalse(marker.exists(), 'Git ran before explicit confirmation')
+
+    def test_confirmation_pins_cupel_selected_from_relative_path(self):
+        caller = Path(self.directory.name) / 'caller'
+        selected = self.repo / 'selected-cupel'
+        wrong = self.repo / 'wrong-cupel'
+        self.executable(caller / 'bin' / 'cupel',
+                        f'from pathlib import Path\nPath({str(selected)!r}).write_text(str(Path.cwd()))')
+        self.executable(self.repo / 'bin' / 'cupel',
+                        f'from pathlib import Path\nPath({str(wrong)!r}).touch()')
+        with chdir(caller), patch.dict(os.environ, PATH='bin' + os.pathsep + os.defpath), \
+                patch('builtins.input', return_value='TRUST'), redirect_stdout(io.StringIO()):
+            self.assertEqual(start.start_session(self.repo), 0)
+        self.assertTrue(selected.exists(), 'The originally selected Cupel did not run')
+        self.assertEqual(selected.read_text(), str(self.repo))
+        self.assertFalse(wrong.exists())
 
     def test_real_help_and_local_help_use_public_name(self):
         for arguments in (('--help',), ('add', '--help'), ('watch', '--help')):
@@ -218,7 +265,6 @@ class ExecutableTests(unittest.TestCase):
         self.assertTrue((self.repo / '.git' / 'tresor-local').exists())
 
     def test_nonterminal_and_explicit_briefing_are_read_only(self):
-        self.require_briefing()
         for arguments in ((), ('briefing',), ('--repo', str(self.repo), 'briefing')):
             with self.subTest(arguments=arguments):
                 result = self.execute(*arguments)
@@ -230,7 +276,6 @@ class ExecutableTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'PTY requires Unix')
     def test_guided_create_with_flag_like_input_in_real_terminal(self):
-        self.require_briefing()
         import errno
         import pty
         import select
