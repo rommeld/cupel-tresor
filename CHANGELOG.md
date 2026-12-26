@@ -1,6 +1,14 @@
 # Changelog
 
-Changes merged through `ddd2bb0`, including PR #12. These entries describe merged code, not a packaged release. Planned work is separate in the [draft 0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md).
+## 0.2.0 source-checkout developer preview
+
+Changes merged through `4defa49`, including PR #14. These entries describe merged code, not a tagged or published package. See the [0.2.0 preview notes](RELEASE-NOTES-0.2.0-preview.md) for usage and limitations.
+
+### Local-first planning and offline quickstart
+
+- PR #13 adds `plan` and the `[p]` launcher choice. Planning requires an interactive terminal and explicit trust for one unsandboxed Cupel response. A separate, fresh approval admits the scoped plan atomically into the local queue without contacting Linear or starting workers. Existing watchers can dispatch approved tasks immediately.
+- PR #13 adds an offline rehearsal with a fake Cupel boundary. It checks plan approval, dependent tasks, human review and integration before acceptance, cumulative turn limits, and duplicate prevention without live model or board access.
+- PR #14 adds the night-shift README banner and an offline quickstart that distinguishes scripted demos from trusted model execution.
 
 ## Source launcher and discovery
 
