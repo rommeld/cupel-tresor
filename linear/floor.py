@@ -105,21 +105,27 @@ class LocalData:
             marker = (flag.st_dev, flag.st_ino, flag.st_mtime_ns, flag.st_ctime_ns)
         return ((root.st_dev, root.st_ino, db.st_dev, db.st_ino), marker)
 
-    def read(self):
+    def read(self, *, immutable=False):
         if self.db is None:
             return Snapshot(message='No local queue.')
         try:
             token = self.token()
             wal = self.db.with_name(self.db.name + '-wal')
-            idle = not wal.exists()
+            # Startup must never acquire SQLite shared-memory read marks. Do not
+            # present an immutable main-file view as current when WAL may exist.
+            if immutable and os.path.lexists(wal):
+                return Snapshot(message='Local queue unavailable.')
+            idle = immutable or not wal.exists()
             if not idle and not self.db.with_name(self.db.name + '-shm').is_file():
                 return Snapshot(message='Local queue unavailable.')
             before = self.db.stat().st_mtime_ns
-            uri = self.db.as_uri() + '?mode=ro' + ('&immutable=1' if idle else '')
+            uri = self.db.as_uri() + '?mode=ro' + ('&immutable=1' if immutable or idle else '')
             with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                if immutable:
+                    db.execute('PRAGMA temp_store=MEMORY')
                 db.execute('BEGIN')
                 rows, held = self.rows(db)
-            if idle and (wal.exists() or before != self.db.stat().st_mtime_ns):
+            if idle and (os.path.lexists(wal) or before != self.db.stat().st_mtime_ns):
                 return Snapshot(message='Local queue changed. Retrying.')
             if self.token() != token:
                 return Snapshot(message='Local queue changed. Retrying.')

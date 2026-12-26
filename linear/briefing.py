@@ -1,8 +1,9 @@
 """Compact offline startup summary; never starts work or creates local state."""
 
 from pathlib import Path
+import os
 import re
-import sys
+import stat
 
 from floor import LocalData, Snapshot
 from local import PROJECT
@@ -21,8 +22,13 @@ LIMIT = 5
 
 def _metadata(path):
     """Read only small Git pointer files, never repository configuration or hooks."""
-    with path.open('rb') as stream:
-        raw = stream.read(4097)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Nonregular Git metadata.')
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
     if len(raw) > 4096 or b'\x00' in raw:
         raise ValueError('Invalid Git pointer.')
     return raw.decode('utf-8').rstrip('\r\n')
@@ -109,8 +115,8 @@ def _revision(repo, common):
     return 'HEAD unknown'
 
 
-def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | None]:
-    """Return text and checkout; opt into terminal identity only after confirmation."""
+def briefing(path: Path) -> tuple[str, Path | None]:
+    """Return an offline summary without exposing checkout identity or writing state."""
     repo, common = _checkout(path)
     lines = ['Offline startup briefing (read-only)']
     snapshot = Snapshot()
@@ -118,15 +124,10 @@ def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | 
     if repo is None:
         lines += ['Repository: checkout missing.', 'Stacks: unknown']
         queue = 'unknown (checkout missing)'
-        step = 'Select an existing Git checkout in the session.'
+        step = 'Use --repo DIR to select an existing Git checkout.'
     else:
         revision = _revision(repo, common)
-        identity = 'Git checkout'
-        # Kit may opt in only after trusted-session confirmation; never in logs.
-        if trusted_session and sys.stdout.isatty():
-            name = re.sub(r'[^A-Za-z0-9._-]', '_', repo.name)[:20]
-            identity = name or 'Git checkout'
-        lines += [f'Repository: {identity}; {revision}.',
+        lines += [f'Repository: Git checkout; {revision}.',
                   f'Stacks: {_stacks(repo)[:64]}']
         try:
             root = common / 'tresor-local'
@@ -134,9 +135,9 @@ def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | 
                 root.lstat()
             except FileNotFoundError:
                 queue = 'not initialized'
-                step = 'Add a scoped task in the confirmed checkout session.'
+                step = 'Choose [t], then add a scoped task.'
             else:
-                snapshot = LocalData(root, PROJECT).read()
+                snapshot = LocalData(root, PROJECT).read(immutable=True)
                 queue = 'unreadable or unsafe (not verified empty)'
                 step = 'Check local state ownership, permissions and integrity.'
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -149,8 +150,8 @@ def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | 
     if available:
         queue = ('snapshot' if rows else 'empty') + (
             '; watch paused' if snapshot.paused else '; watch status unknown')
-        step = ('Inspect a task in the confirmed checkout session.' if rows else
-                'Add a scoped task in the confirmed checkout session.')
+        step = (f'Choose [t], then inspect {rows[0]["id"]}.' if rows else
+                'Choose [t], then add a scoped task.')
     if revision == 'first commit needed before worker runs' and (
             available or queue == 'not initialized'):
         step = 'Create the first commit before running workers.'
@@ -170,6 +171,6 @@ def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | 
               f'Next: {_items(candidates) or empty}',
               f'Blocked: {_items(row["id"] for row in blocked) or empty}',
               f'Needs review: {_items(review) or empty}']
-    lines.append('Safety: local snapshot only; no live checks, authorization or execution.')
+    lines.append('Safety: external limits/processes unknown; no live checks or execution.')
     lines.append(f'Try next: {step}')
     return '\n'.join(lines), repo
