@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from briefing import _checkout
 from factory_plan import parse_plan, plan_prompt
 from linear_agent_worker import WorkerError
 from local import PROJECT, REPO, Store, checkout, private_root
-from local_board import LocalBoard
+from local_board import LocalBoard, validate_plan_context
 from local_runner import trajectory_answer, turn
 
 
@@ -42,7 +43,7 @@ def plan(path):
         print('\nCancelled. No plan enqueued.')
         return 0
     except (WorkerError, OSError, ValueError, KeyError, IndexError, TypeError,
-            RuntimeError, subprocess.SubprocessError):
+            RuntimeError, subprocess.SubprocessError, sqlite3.Error):
         print('Local planning failed or checkout changed. No plan enqueued. '
               'Private planner/tool details were not printed.')
         return 1
@@ -98,6 +99,8 @@ def _plan(path):
     if not tasks:
         print('Planner proposed no new tasks. Nothing enqueued.')
         return 0
+    for number, task in enumerate(tasks, 1):
+        validate_plan_context(goal, task, number=number)
     print('Validated proposal (complete JSON; terminal controls escaped):')
     print(json.dumps({'goal': goal, 'repo': REPO, 'tasks': tasks}, ensure_ascii=True, indent=2))
     print('WARNING: an existing watcher can dispatch immediately after approval.')
