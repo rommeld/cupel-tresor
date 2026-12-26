@@ -23,11 +23,16 @@ class CheckError(Exception):
 
 def environment():
     # Do not let caller overrides redirect Git or Ruff output/configuration.
-    return {
+    result = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("GIT_", "RUFF_"))
     }
+    # Missing promisor objects must fail without fetching or writing packs.
+    # The empty transport allowlist also protects Git versions before
+    # GIT_NO_LAZY_FETCH was supported, overriding repo protocol allowances.
+    result.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    return result
 
 
 def execute(arguments, cwd, data=None):
@@ -264,6 +269,11 @@ def main(argv=None):
     try:
         if sys.version_info < (3, 11):
             raise CheckError("Python >= 3.11 is required")
+        if args.mode == "index" and "GIT_INDEX_FILE" in os.environ:
+            raise CheckError(
+                "index mode does not support GIT_INDEX_FILE; "
+                "alternate commit indexes require a separate snapshot check"
+            )
         with tempfile.TemporaryDirectory(prefix="tresor-quality-") as temporary:
             ruff = require_ruff(temporary)
             if args.mode == "candidate":

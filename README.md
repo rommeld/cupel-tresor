@@ -86,6 +86,8 @@ Provision tools separately: Python >= 3.11, Git >= 2.31 for Git modes, and **Ruf
 0.12.3** on PATH (pinned in `quality/requirements.txt`). The command checks these
 requirements and fails closed, even for empty scope. It never installs tools,
 uses the network, fixes files, writes the index, or creates repository caches.
+All Git reads disable lazy fetching and deny every transport (also on Git 2.31);
+missing promisor objects produce exit 2 rather than fetching or writing packs.
 Use a trusted PATH and interpreter; `-I` isolates Python imports. Run the checker
 and its adjacent `quality/ruff.toml` from trusted code, never from a candidate.
 
@@ -94,6 +96,10 @@ commit); intent-to-add files are not staged. `revisions` resolves both commit
 names once and checks their exact tree difference, not a merge-base range. Git
 modes check added/modified/renamed destinations, skip deletions, and reject
 unmerged entries and changed Python symlinks. Linked worktrees are supported.
+`index` rejects any supplied `GIT_INDEX_FILE` with exit 2, including the temporary
+index supplied by `git commit --only` / `git commit PATH...`. It never silently
+checks the default index instead. Such callers need a separate exact snapshot
+check; do not unset the variable to make a path-limited commit pass.
 `candidate` requires a caller-supplied changed-file scope of existing regular
 files relative to the tree; repeat `--path`. Omit deleted files. It does not infer
 changes or prove scope completeness. The caller must keep the candidate tree
@@ -102,8 +108,9 @@ quiescent while it is read; symlink traversal and escaping paths are rejected.
 All modes feed selected `.py`/`.pyi` bytes through the same Ruff lint and format
 checks with the adjacent explicit config, targeting Python 3.11. Candidate/repo
 Ruff settings, ignore files, and `RUFF_*`/`GIT_*` environment overrides are not
-used. This is a changed-file gate, not a whole-repo cleanup or a Python 3.11
-runtime compatibility proof. Existing lint directives in source still apply.
+used (except the explicit `GIT_INDEX_FILE` rejection above). This is a changed-file
+gate, not a whole-repo cleanup or a Python 3.11 runtime compatibility proof.
+Existing lint directives in source still apply.
 Comments and secret detection are **not implemented**; those rules, installation,
 hook/CI wiring, and factory integration are follow-up work.
 

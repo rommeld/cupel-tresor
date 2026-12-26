@@ -65,9 +65,19 @@ class PolicyTests(unittest.TestCase):
                 quality.Git(".", ".")
 
     def test_environment_overrides_removed(self):
-        with patch.dict(os.environ, {"RUFF_OUTPUT_FILE": "bad", "GIT_DIR": "bad"}):
+        with patch.dict(
+            os.environ,
+            {
+                "RUFF_OUTPUT_FILE": "bad",
+                "GIT_DIR": "bad",
+                "GIT_ALLOW_PROTOCOL": "file:https",
+                "GIT_NO_LAZY_FETCH": "0",
+            },
+        ):
             self.assertNotIn("RUFF_OUTPUT_FILE", quality.environment())
             self.assertNotIn("GIT_DIR", quality.environment())
+            self.assertEqual(quality.environment()["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(quality.environment()["GIT_NO_LAZY_FETCH"], "1")
 
     def test_python_floor(self):
         with (
@@ -111,6 +121,7 @@ class SnapshotTests(unittest.TestCase):
         self.env = quality.environment()
         self.env.update(
             {
+                "GIT_ALLOW_PROTOCOL": "file",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_AUTHOR_NAME": "Fixture",
@@ -205,6 +216,99 @@ class SnapshotTests(unittest.TestCase):
         head = self.commit()
         self.check("revisions", "--base", "missing", "--head", head, expected=2)
 
+    def test_missing_promisor_blob_never_fetches_or_mutates_repository(self):
+        real_git = shutil.which("git")
+        for mode in ("index", "revisions"):
+            for ignore_no_lazy_fetch in (False, True):
+                with self.subTest(mode=mode, legacy=ignore_no_lazy_fetch):
+                    self.repo = self.root / f"promisor-{mode}-{ignore_no_lazy_fetch}"
+                    self.repo.mkdir()
+                    self.git("init", "-q")
+                    self.git("config", "core.hooksPath", str(self.root / "no-hooks"))
+                    self.git("config", "commit.gpgsign", "false")
+                    self.write("notes.txt", b"base\n")
+                    base = self.commit()
+                    self.write("a.py")
+                    head = self.commit()
+                    oid = self.git("rev-parse", "HEAD:a.py").decode()
+                    remote = self.root / (self.repo.name + "-remote.git")
+                    self.git(
+                        "clone", "--bare", "--no-hardlinks", str(self.repo), str(remote)
+                    )
+                    marker = self.root / (self.repo.name + "-helper-called")
+                    helper = self.root / (self.repo.name + "-upload-pack")
+                    helper.write_text(
+                        f"#!{sys.executable}\n"
+                        "import os, pathlib, sys\n"
+                        f"pathlib.Path({str(marker)!r}).touch()\n"
+                        f"os.execv({real_git!r}, ['git', 'upload-pack', *sys.argv[1:]])\n"
+                    )
+                    helper.chmod(0o700)
+                    self.git("config", "remote.origin.url", str(remote))
+                    self.git("config", "remote.origin.promisor", "true")
+                    self.git("config", "remote.origin.partialclonefilter", "blob:none")
+                    self.git("config", "remote.origin.uploadpack", str(helper))
+                    self.git("config", "protocol.file.allow", "always")
+                    self.git("reset", "--soft", base)
+                    (self.repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+                    extra_env = {}
+                    if ignore_no_lazy_fetch:
+                        # Exercise the transport defense even if Git ignores the
+                        # newer lazy-fetch environment control (as at our floor).
+                        tools = self.root / (self.repo.name + "-tools")
+                        tools.mkdir()
+                        wrapper = tools / "git"
+                        wrapper.write_text(
+                            f"#!{sys.executable}\n"
+                            "import os, sys\n"
+                            "os.environ.pop('GIT_NO_LAZY_FETCH', None)\n"
+                            f"os.execv({real_git!r}, ['git', *sys.argv[1:]])\n"
+                        )
+                        wrapper.chmod(0o700)
+                        extra_env["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+
+                    def state():
+                        return {
+                            path.relative_to(self.repo): (
+                                path.stat().st_mode,
+                                path.stat().st_mtime_ns,
+                                path.read_bytes() if path.is_file() else None,
+                            )
+                            for path in self.repo.rglob("*")
+                        }
+
+                    before = state()
+                    arguments = (
+                        ("index",)
+                        if mode == "index"
+                        else ("revisions", "--base", base, "--head", head)
+                    )
+                    try:
+                        self.check(*arguments, expected=2, extra_env=extra_env)
+                    finally:
+                        self.assertFalse(marker.exists(), "upload-pack helper invoked")
+                        self.assertEqual(before, state())
+
+    def test_alternate_commit_index_fails_explicitly_instead_of_checking_default(self):
+        self.write("a.py")
+        self.commit()
+        alternate = self.root / "commit index"
+        shutil.copyfile(self.repo / ".git" / "index", alternate)
+        self.write("a.py", BAD, stage=False)
+        env = self.env | {"GIT_INDEX_FILE": str(alternate)}
+        result = run(["git", "add", "a.py"], self.repo, env)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn("PASS (0 Python files)", self.check("index"))
+        before = alternate.read_bytes()
+        for value in (str(alternate), ""):
+            with self.subTest(index=value):
+                output = self.check(
+                    "index", expected=2, extra_env={"GIT_INDEX_FILE": value}
+                )
+                self.assertIn("GIT_INDEX_FILE", output)
+                self.assertNotIn("PASS", output)
+        self.assertEqual(before, alternate.read_bytes())
+
     def test_rename_checks_destination_and_deletions_are_skipped(self):
         self.write("old name.py", BAD)
         self.write("delete.py", BAD)
@@ -289,7 +393,6 @@ class SnapshotTests(unittest.TestCase):
             expected=1,
             extra_env={
                 "RUFF_OUTPUT_FILE": str(output_file),
-                "GIT_INDEX_FILE": str(self.root / "wrong-index"),
             },
         )
         self.assertFalse(output_file.exists())
