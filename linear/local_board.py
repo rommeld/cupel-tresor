@@ -2,6 +2,7 @@ import json
 from pathlib import PurePosixPath
 from uuid import UUID, uuid4, uuid5
 
+from factory_plan import _task_order
 from linear_agent_worker import WorkerError
 
 
@@ -27,6 +28,11 @@ class LocalBoard:
                     project TEXT NOT NULL, issue TEXT NOT NULL, role TEXT NOT NULL, log TEXT NOT NULL,
                     PRIMARY KEY (project, issue)
                 );
+                CREATE TABLE IF NOT EXISTS local_plan_task (
+                    project TEXT NOT NULL, goal TEXT NOT NULL, task_key TEXT NOT NULL,
+                    issue TEXT NOT NULL, task TEXT NOT NULL,
+                    PRIMARY KEY (project, goal, task_key), UNIQUE (project, issue)
+                );
             ''')
             db.execute('''INSERT INTO local_issue(project, number, issue, title) VALUES (?,0,?,'Local goal')
                           ON CONFLICT(project, number) DO NOTHING''', (project, str(uuid4())))
@@ -49,7 +55,49 @@ class LocalBoard:
                      for r in db.execute('SELECT * FROM local_issue WHERE project=? ORDER BY number', (self.project,))}
             for row in db.execute('SELECT issue, body FROM local_comment WHERE project=? ORDER BY seq', (self.project,)):
                 cards[row['issue']]['comments'].append(row['body'])
+            for row in db.execute('SELECT issue, goal, task FROM local_plan_task WHERE project=?', (self.project,)):
+                task = json.loads(row['task'])
+                cards[row['issue']]['description'] = f"Goal: {row['goal']}\n\n{task['description']}"
+                cards[row['issue']]['priority'] = task['priority']
             return cards
+
+    def add_plan(self, goal: str, tasks: list[dict]) -> dict[str, str]:
+        """Atomically admit approved builders; goal/key retries never replace work."""
+        if not isinstance(goal, str) or not goal.strip():
+            raise WorkerError('Expected a local plan goal.')
+        goal = goal.strip()
+        try:
+            _task_order(tasks, ['00000000-0000-0000-0000-000000000001'])
+        except ValueError as error:
+            raise WorkerError(str(error)) from error
+        if not tasks:
+            return {}
+        proposals = {task['key']: json.dumps(task, sort_keys=True) for task in tasks}
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = {row['task_key']: row for row in db.execute(
+                'SELECT task_key, issue, task FROM local_plan_task WHERE project=? AND goal=?',
+                (self.project, goal))}
+            for key, proposal in proposals.items():
+                if key in existing and existing[key]['task'] != proposal:
+                    raise WorkerError(f'Local plan task already has different approved work: {key}')
+            ids = {key: existing[key]['issue'] if key in existing else str(uuid4()) for key in proposals}
+            number = db.execute('SELECT max(number) FROM local_issue WHERE project=?', (self.project,)).fetchone()[0]
+            references = {}
+            for task in tasks:
+                key = task['key']
+                if key in existing:
+                    references[key] = f"LOCAL-{self._issue(db, ids[key])['number']}"
+                    continue
+                number += 1
+                db.execute('''INSERT INTO local_issue(project, number, issue, title, paths, blockers)
+                              VALUES (?,?,?,?,?,?)''',
+                           (self.project, number, ids[key], task['title'], json.dumps(task['paths']),
+                            json.dumps([ids[dependency] for dependency in task['depends_on']])))
+                db.execute('INSERT INTO local_plan_task(project, goal, task_key, issue, task) VALUES (?,?,?,?,?)',
+                           (self.project, goal, key, ids[key], proposals[key]))
+                references[key] = f'LOCAL-{number}'
+            return references
 
     def add(self, title, paths, blockers=(), *, role='builder', log=''):
         if not isinstance(title, str) or not title.strip():
