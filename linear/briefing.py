@@ -2,12 +2,12 @@
 
 from pathlib import Path
 import re
-from uuid import NAMESPACE_URL, uuid5
+import sys
 
 from floor import LocalData, Snapshot
+from local import PROJECT
 
 
-PROJECT = str(uuid5(NAMESPACE_URL, 'tresor-local'))
 MANIFESTS = (
     ('package.json', 'JavaScript/TypeScript'),
     ('pyproject.toml', 'Python'), ('requirements.txt', 'Python'), ('setup.py', 'Python'),
@@ -71,55 +71,105 @@ def _stacks(repo):
 
 def _items(ids):
     ids = list(dict.fromkeys(ids))
-    return ', '.join(ids[:LIMIT]) + (f' (+{len(ids) - LIMIT} more)' if len(ids) > LIMIT else '')
+    for count in range(min(LIMIT, len(ids)), 0, -1):
+        text = ', '.join(ids[:count])
+        if count < len(ids):
+            text += f' (+{len(ids) - count} more)'
+        if len(text) <= 64:
+            return text
+    return ''
 
 
-def briefing(path: Path) -> tuple[str, Path | None]:
-    """Return printable, privacy-preserving text and the resolved checkout root."""
+def _revision(repo, common):
+    """Resolve only bounded pointer files; never invoke Git or load its config."""
+    try:
+        marker = repo / '.git'
+        gitdir = marker if marker.is_dir() else repo / _metadata(marker)[len('gitdir: '):]
+        head = _metadata(gitdir / 'HEAD')
+        if head.startswith('ref: '):
+            ref = head[5:]
+            if not re.fullmatch(r'refs/[A-Za-z0-9_./-]+', ref) or any(
+                    part in {'', '.', '..'} for part in ref.split('/')):
+                return 'HEAD unknown'
+            try:
+                head = _metadata(common / ref)
+            except FileNotFoundError:
+                try:
+                    packed = _metadata(common / 'packed-refs')
+                except FileNotFoundError:
+                    packed = ''
+                head = next((line.split(' ')[0] for line in packed.splitlines()
+                             if line.endswith(' ' + ref)), '')
+                if not head:
+                    return 'first commit needed before worker runs'
+        if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head):
+            return 'HEAD ' + head[:12]
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        pass
+    return 'HEAD unknown'
+
+
+def briefing(path: Path, *, trusted_session: bool = False) -> tuple[str, Path | None]:
+    """Return text and checkout; opt into terminal identity only after confirmation."""
     repo, common = _checkout(path)
     lines = ['Offline startup briefing (read-only)']
+    snapshot = Snapshot()
+    revision = ''
     if repo is None:
-        lines += ['Repository: unavailable; select an existing Git checkout.',
-                  'Likely stacks: unknown']
-        snapshot = Snapshot(message='No checkout.')
+        lines += ['Repository: checkout missing.', 'Stacks: unknown']
+        queue = 'unknown (checkout missing)'
+        step = 'Select an existing Git checkout in the session.'
     else:
-        lines += ['Repository: Git checkout detected (path hidden).',
-                  f'Likely stacks (manifest names only): {_stacks(repo)}']
+        revision = _revision(repo, common)
+        identity = 'Git checkout'
+        # Kit may opt in only after trusted-session confirmation; never in logs.
+        if trusted_session and sys.stdout.isatty():
+            name = re.sub(r'[^A-Za-z0-9._-]', '_', repo.name)[:20]
+            identity = name or 'Git checkout'
+        lines += [f'Repository: {identity}; {revision}.',
+                  f'Stacks: {_stacks(repo)[:64]}']
         try:
-            snapshot = LocalData(common / 'tresor-local', PROJECT).read()
+            root = common / 'tresor-local'
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                queue = 'not initialized'
+                step = 'Add a scoped task in the confirmed checkout session.'
+            else:
+                snapshot = LocalData(root, PROJECT).read()
+                queue = 'unreadable or unsafe (not verified empty)'
+                step = 'Check local state ownership, permissions and integrity.'
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            snapshot = Snapshot(message='Local queue unavailable.')
+            queue = 'unreadable or unsafe (not verified empty)'
+            step = 'Check local state ownership, permissions and integrity.'
 
     available = snapshot.token is not None and not snapshot.message
     rows = [row for row in snapshot.rows if isinstance(row.get('id'), str)
             and SAFE_ID.fullmatch(row['id'])] if available else []
-    if not available:
-        lines.append('Local queue: unavailable (not verified empty); watch pause unknown.')
-    else:
-        lines.append('Local queue: ' + ('snapshot' if rows else 'empty') +
-                     ('; watch paused.' if snapshot.paused else '; pause marker absent (watch status unknown).'))
+    if available:
+        queue = ('snapshot' if rows else 'empty') + (
+            '; watch paused' if snapshot.paused else '; watch status unknown')
+        step = ('Inspect a task in the confirmed checkout session.' if rows else
+                'Add a scoped task in the confirmed checkout session.')
+    if revision == 'first commit needed before worker runs' and (
+            available or queue == 'not initialized'):
+        step = 'Create the first commit before running workers.'
+    lines.append(f'Local queue: {queue}.')
 
     blocked = [row for row in rows if row['waiting'] or row['id'] in snapshot.held
                or row['worker'] == 'Stale'
-               or row['outcome'] in {'blocked', 'clarification_required', 'failed', 'verification_failed'}]
+               or (row['state'] != 'Todo' and row['outcome'] in
+                   {'blocked', 'clarification_required', 'failed', 'verification_failed'})]
     blocked_ids = {row['id'] for row in blocked}
     now = [row['id'] for row in rows if row['state'] == 'In Progress']
     candidates = [row['id'] for row in rows if row['state'] == 'Todo' and row['paths'] > 0
                   and row['id'] not in blocked_ids]
     review = [row['id'] for row in rows if row['state'] == 'In Review']
-    empty = 'none in local snapshot' if available else 'unknown'
-    lines += [f'Now (board In Progress, not live processes): {_items(now) or empty}',
-              f'Next (candidates, not authorization): {_items(candidates) or empty}',
-              f'Blocked (dependencies/held/stale/outcomes): {_items(row["id"] for row in blocked) or empty}',
-              f'Needs review (local board only): {_items(review) or empty}']
-    if available:
-        held = [row['id'] for row in rows if row['id'] in snapshot.held]
-        stale = [row['id'] for row in rows if row['worker'] == 'Stale']
-        lines.append(f'Held: {_items(held) or "none"}; stale claims: {_items(stale) or "none"}.')
-    lines.append('Limits, processes, Linear, and review results: unknown (not verified offline).')
-    lines.append('Explore: cupel-tresor demo; cupel-tresor preview')
-    if rows:
-        lines.append(f'Inspect: cupel-tresor inspect {rows[0]["id"]}')
-    if repo is not None:
-        lines.append("Add explicitly: cupel-tresor add 'Task' --path FILE")
+    empty = 'none' if available else 'unknown'
+    lines += [f'Now: {_items(now) or empty}',
+              f'Next: {_items(candidates) or empty}',
+              f'Blocked: {_items(row["id"] for row in blocked) or empty}',
+              f'Needs review: {_items(review) or empty}']
+    lines.append('Safety: local snapshot only; no live checks, authorization or execution.')
+    lines.append(f'Try next: {step}')
     return '\n'.join(lines), repo
