@@ -57,6 +57,8 @@ def _checkout(path):
                 common = (gitdir / _metadata(gitdir / 'commondir')).resolve(strict=True)
             if not common.is_dir() or not (common / 'HEAD').is_file():
                 return None, None
+            if not all((common / name).is_dir() for name in ('objects', 'refs')):
+                return None, None
             return repo, common
     except (OSError, ValueError, UnicodeError, RuntimeError):
         pass

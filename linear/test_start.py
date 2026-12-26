@@ -23,6 +23,8 @@ class StartTests(unittest.TestCase):
         repo = Path(self.directory.name).resolve()
         (repo / '.git').mkdir()
         (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+        (repo / '.git' / 'objects').mkdir()
+        (repo / '.git' / 'refs').mkdir()
         root = patch('start.ROOT', repo)
         root.start()
         self.addCleanup(root.stop)
@@ -174,6 +176,17 @@ class StartTests(unittest.TestCase):
             self.assertEqual(start.first_task(nested), 1)
         prompt.assert_not_called()
         popen.assert_not_called()
+
+    def test_head_only_checkout_cannot_reach_trust_or_create(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / '.git').mkdir()
+            (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+            with patch('builtins.input') as prompt, patch('start.subprocess.Popen') as popen:
+                self.assertEqual(start.start_session(repo), 1)
+                self.assertEqual(start.first_task(repo), 1)
+            prompt.assert_not_called()
+            popen.assert_not_called()
 
     def test_identity_and_title_cannot_print_terminal_controls(self):
         with tempfile.TemporaryDirectory() as directory:

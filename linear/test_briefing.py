@@ -138,6 +138,25 @@ class BriefingTest(unittest.TestCase):
             (other / '.git').write_text(pointer)
             self.assertIsNone(briefing(other)[1])
 
+    def test_incomplete_git_layout_is_not_a_checkout(self):
+        other = self.root / 'incomplete'
+        other.mkdir()
+        gitdir = other / '.git'
+        gitdir.mkdir()
+        (gitdir / 'HEAD').write_text('ref: refs/heads/main\n')
+        for directories in ((), ('objects',), ('refs',)):
+            with self.subTest(directories=directories):
+                for name in directories:
+                    (gitdir / name).mkdir()
+                before = self.files()
+                with patch('subprocess.Popen', side_effect=AssertionError):
+                    text, repo = briefing(other)
+                self.assertIsNone(repo)
+                self.assertIn('Repository: checkout missing', text)
+                self.assertEqual(self.files(), before)
+                for name in directories:
+                    (gitdir / name).rmdir()
+
     def test_empty_queue_is_not_unavailable(self):
         self.board()
         before = self.files()
