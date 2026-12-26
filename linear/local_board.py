@@ -2,11 +2,34 @@ import json
 from pathlib import PurePosixPath
 from uuid import UUID, uuid4, uuid5
 
+from factory_outcome import context_json
 from factory_plan import _task_order
 from linear_agent_worker import WorkerError
 
 
 STATES = {'Backlog', 'Todo', 'In Progress', 'In Review', 'Done', 'Canceled', 'Duplicate'}
+_PLACEHOLDER = '00000000-0000-0000-0000-000000000001'
+
+
+def _card(issue, number, title, state, milestone, parent, blockers):
+    return dict(id=issue, identifier=f'LOCAL-{number}', title=title, description=title,
+                state=state, priority=2, milestone=milestone, parent=parent,
+                blockers=blockers, comments=[], assignee=None, delegate=None)
+
+
+def _planned_card(card, goal, task):
+    return card | dict(description=f"Goal: {goal}\n\n{task['description']}", priority=task['priority'])
+
+
+def validate_plan_context(goal, task, *, number=1, issue=_PLACEHOLDER,
+                          milestone=_PLACEHOLDER, parent=_PLACEHOLDER, blockers=None):
+    """Check known mandatory context, without predicting future prerequisite results."""
+    card = _card(issue, number, task['title'], 'In Progress', milestone, parent,
+                 blockers if blockers is not None else [_PLACEHOLDER for _ in task['depends_on']])
+    try:
+        context_json(_planned_card(card, goal, task), task['paths'], {}, [])
+    except ValueError as error:
+        raise WorkerError(str(error)) from error
 
 
 class LocalBoard:
@@ -48,17 +71,15 @@ class LocalBoard:
     def read(self):
         with self.store.db() as db:
             db.execute('BEGIN')
-            cards = {r['issue']: dict(id=r['issue'], identifier=f"LOCAL-{r['number']}", title=r['title'],
-                                     description=r['title'], state=r['state'], priority=2,
-                                     milestone=self.milestones[0], parent=self.goal if r['number'] else None,
-                                     blockers=json.loads(r['blockers']), comments=[], assignee=None, delegate=None)
+            cards = {r['issue']: _card(r['issue'], r['number'], r['title'], r['state'],
+                                      self.milestones[0], self.goal if r['number'] else None,
+                                      json.loads(r['blockers']))
                      for r in db.execute('SELECT * FROM local_issue WHERE project=? ORDER BY number', (self.project,))}
             for row in db.execute('SELECT issue, body FROM local_comment WHERE project=? ORDER BY seq', (self.project,)):
                 cards[row['issue']]['comments'].append(row['body'])
             for row in db.execute('SELECT issue, goal, task FROM local_plan_task WHERE project=?', (self.project,)):
                 task = json.loads(row['task'])
-                cards[row['issue']]['description'] = f"Goal: {row['goal']}\n\n{task['description']}"
-                cards[row['issue']]['priority'] = task['priority']
+                cards[row['issue']] = _planned_card(cards[row['issue']], row['goal'], task)
             return cards
 
     def add_plan(self, goal: str, tasks: list[dict]) -> dict[str, str]:
@@ -87,9 +108,16 @@ class LocalBoard:
             for task in tasks:
                 key = task['key']
                 if key in existing:
-                    references[key] = f"LOCAL-{self._issue(db, ids[key])['number']}"
+                    existing_number = self._issue(db, ids[key])['number']
+                    validate_plan_context(goal, task, number=existing_number, issue=ids[key],
+                                          milestone=self.milestones[0], parent=self.goal,
+                                          blockers=[ids[d] for d in task['depends_on']])
+                    references[key] = f'LOCAL-{existing_number}'
                     continue
                 number += 1
+                validate_plan_context(goal, task, number=number, issue=ids[key],
+                                      milestone=self.milestones[0], parent=self.goal,
+                                      blockers=[ids[d] for d in task['depends_on']])
                 db.execute('''INSERT INTO local_issue(project, number, issue, title, paths, blockers)
                               VALUES (?,?,?,?,?,?)''',
                            (self.project, number, ids[key], task['title'], json.dumps(task['paths']),

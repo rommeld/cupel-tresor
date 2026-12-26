@@ -1,6 +1,7 @@
 """Offline CLI approval tests with a disposable checkout and fake Cupel boundary."""
 
 import copy
+from contextlib import closing
 import errno
 import json
 import os
@@ -178,6 +179,41 @@ class LocalPlanCLI(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertFalse((original / 'tresor-local').exists())
         self.assertFalse((other / '.git' / 'tresor-local').exists())
+
+    def test_oversized_context_is_rejected_before_preview(self):
+        self.proposal([dict(TASK, description='x' * 25000 + '\nAcceptance test: passes.')])
+        text = self.interactive([(b'Type TRUST', b'TRUST\n'),
+                                 (b'Local goal', b'Fix parser\n')], expected=1)
+        self.assertNotIn('Validated proposal', text)
+        self.assertNotIn('Type APPROVE', text)
+        self.assertFalse(self.state.exists())
+
+    def test_database_failure_after_approval_is_private_and_atomic(self):
+        snapshot = None
+
+        def approve(text):
+            nonlocal snapshot
+            # A separate process initializes only this disposable board.
+            subprocess.run([sys.executable, '-B', '-c',
+                'from pathlib import Path; from local import Store, PROJECT, private_root; '
+                'from local_board import LocalBoard; import sys; '
+                'b = LocalBoard(Store(private_root(Path(sys.argv[1])) / "local.sqlite3"), PROJECT); '
+                'b.add("Existing task", ["docs"])', str(self.repo / '.git')],
+                cwd=ROOT / 'linear', env=self.env, check=True)
+            with closing(sqlite3.connect(self.state / 'local.sqlite3')) as db, db:
+                snapshot = list(db.iterdump())
+                db.execute("""CREATE TRIGGER reject_plan BEFORE INSERT ON local_plan_task
+                              BEGIN SELECT RAISE(ABORT, 'PRIVATE database detail'); END""")
+            return re.search(r'Type (APPROVE [0-9a-f]{6})', text)[1].encode() + b'\n'
+
+        text = self.planning(approve, expected=1)
+        self.assertIn('No plan enqueued', text)
+        for private in ('PRIVATE database detail', 'Traceback', 'Plan enqueued;'):
+            self.assertNotIn(private, text)
+        with closing(sqlite3.connect(self.state / 'local.sqlite3')) as db, db:
+            db.execute('DROP TRIGGER reject_plan')
+            self.assertEqual(list(db.iterdump()), snapshot)
+        self.assertFalse((self.state / 'worktrees').exists())
 
     def test_approval_is_fresh_and_admits_exact_plan_without_dispatch(self):
         def approve(text):

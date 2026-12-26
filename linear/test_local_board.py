@@ -205,6 +205,20 @@ class LocalBoardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(refs.values()), {'LOCAL-2', 'LOCAL-3'})
         self.assertEqual(len(self.board.read()), 4)
 
+    def test_plan_rejects_oversized_mandatory_context_atomically(self):
+        manual = self.board.add('Existing task', ['docs'])
+        tasks = plan_tasks()
+        # The valid task is visited first, so rejection must roll back any writes.
+        tasks[1]['description'] = 'x' * 25000 + '\nAcceptance test: passes.'
+        with self.assertRaisesRegex(WorkerError, 'Mandatory worker context'):
+            self.board.add_plan('Goal', tasks)
+        self.assertEqual(self.board.scopes(), {manual: ['docs']})
+        with self.store.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM local_plan_task').fetchone()[0], 0)
+        # Do not impose a new global description cap: valid large contexts still fit.
+        tasks[1]['description'] = 'x' * 22000 + '\nAcceptance test: passes.'
+        self.assertEqual(set(self.board.add_plan('Goal', tasks)), {'first', 'second'})
+
     def test_plan_is_not_partially_visible_to_watchers(self):
         observations = []
 
