@@ -1,0 +1,13 @@
+target-version = "py311"
+line-length = 88
+preview = false
+respect-gitignore = false
+exclude = []
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
