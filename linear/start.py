@@ -20,7 +20,12 @@ PLANNING = (
 def local(repo, arguments):
     from local import main
 
-    return main(['--repo', str(repo), *arguments])
+    original = sys.argv[0]
+    try:
+        sys.argv[0] = 'cupel-tresor'
+        return main(['--repo', str(repo), *arguments])
+    finally:
+        sys.argv[0] = original
 
 
 def show_briefing(path):
@@ -31,9 +36,25 @@ def show_briefing(path):
     return repo
 
 
-def start_session(repo):
+def confirm_checkout(repo):
     if repo is None:
-        print('Select a Git checkout with --repo DIR before starting a session.')
+        print('Select a Git checkout with --repo DIR, or choose the offline demo.')
+        return None
+    try:
+        root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=repo,
+                                       stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        print('Not a Git checkout. Select --repo DIR, or choose the offline demo.')
+        return None
+    checkout = Path(root.removesuffix('\n')).resolve()
+    print('Selected checkout:', ascii(str(checkout)))
+    print('Confirm this is the checkout you intend to use before continuing.')
+    return checkout
+
+
+def start_session(repo):
+    repo = confirm_checkout(repo)
+    if repo is None:
         return 1
     tresor = repo.resolve() == ROOT
     print('Cupel can execute unsandboxed commands and use your configured model/services.')
@@ -54,21 +75,26 @@ def start_session(repo):
 
 
 def first_task(repo):
+    repo = confirm_checkout(repo)
     if repo is None:
-        print('Select a Git checkout with --repo DIR before creating a local task.')
         return 1
-    print('Create one local builder task; no model, dispatch or network call will run.')
+    print('Create one local builder task in the shared queue.')
+    print('WARNING: an existing watcher may pick up the task immediately and run workers.')
+    print('Queue preview is not a dry run for running watchers; stop them first if needed.')
     title = input('Task title (blank cancels): ').strip()
     if not title:
         return 0
+    if not title.isprintable():
+        print('Use a title without terminal controls. Nothing created.')
+        return 1
     path = input('One explicit repository-relative file or directory: ').strip()
     scope = PurePosixPath(path)
     if (not path or path == '.' or scope.is_absolute() or '..' in scope.parts
-            or '.git' in path.lower().split('/') or str(scope) != path or '\0' in path):
+            or '.git' in path.lower().split('/') or str(scope) != path or not path.isprintable()):
         print('Use a specific repository-relative path without .. or .git. Nothing created.')
         return 1
-    arguments = ['add', title, '--path', path]
-    print('Preview:', shlex.join(['cupel-tresor', '--repo', str(repo), *arguments]))
+    arguments = ['add', '--path=' + path, '--', title]
+    print('Command:', ascii(shlex.join(['cupel-tresor', '--repo', str(repo), *arguments])))
     print('This writes private queue state under the Git common directory, not source files.')
     if input('Type CREATE to create this task, or Enter to cancel: ').strip() != 'CREATE':
         print('Cancelled. Nothing created.')
@@ -77,14 +103,21 @@ def first_task(repo):
     if result:
         return result
     result = local(repo, ['preview'])
-    print('Task created, not dispatched. Review with status/inspect; run requires '
-          '--trust-local and an explicit --turn-limit. Review worktrees before accept.')
+    print('Task created. An existing watcher may already be running it. Review with '
+          'status/inspect; starting run requires --trust-local and an explicit '
+          '--turn-limit. Review worktrees before accept.')
     return result
 
 
 def guided(repo):
-    print('\n[m] Start Magnus / scoped Cupel planning  [d] Offline demo  [f] Floor')
-    print('[t] First local task  [q] Quit (default)')
+    print('\nCupel Tresor')
+    if repo is None:
+        print('No Git checkout selected. Use --repo DIR for project actions.')
+        print('[d] Offline demo  [q] Quit (default)')
+    else:
+        session = 'Start Magnus in Tresor' if repo.resolve() == ROOT else 'Start Cupel planning in this checkout'
+        print(f'[m] {session}')
+        print('[d] Offline demo  [f] Local task floor  [t] Create a local task  [q] Quit (default)')
     choice = input('Choose: ').strip().lower()
     if choice in ('', 'q', 'quit'):
         return 0
@@ -93,7 +126,10 @@ def guided(repo):
     if choice == 'd':
         return command('demo', repo, [])
     if choice == 'f':
-        return local(repo or Path.cwd(), ['tui'])
+        if repo is None:
+            print('No checkout selected. Choose the offline demo, or use --repo DIR.')
+            return 1
+        return local(repo, ['tui'])
     if choice == 't':
         return first_task(repo)
     print('No action taken. Run cupel-tresor again to choose an option.')
@@ -115,10 +151,12 @@ def main(argv=None):
         print('Tresor requires Python 3.11 or newer. Run with a supported python3.', file=sys.stderr)
         return 1
     parser = argparse.ArgumentParser(
+        prog='cupel-tresor',
         description='Read-only project briefing and guided local Tresor onboarding.',
         epilog='No command: briefing; offers choices only in an interactive terminal. '
                'Use --repo DIR before the command. Local run/watch require --trust-local '
-               'and --turn-limit N. No automatic dispatch or network access.')
+               'and --turn-limit N. Discovery starts no workers or services. Existing '
+               'watchers may dispatch new tasks.')
     parser.add_argument('--repo', type=Path, default=Path.cwd(), help='Checkout to inspect (default: current directory).')
     parser.add_argument('command', nargs='?', choices=('briefing', 'demo', 'tui', *LOCAL))
     parser.add_argument('arguments', nargs=argparse.REMAINDER, help='Arguments for the local command; COMMAND --help for details.')

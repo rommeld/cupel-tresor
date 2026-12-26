@@ -12,16 +12,28 @@ Start with Python 3.11 or newer (no Python dependencies):
 ```
 
 No arguments prints a read-only project briefing. In an interactive terminal it
-offers Magnus, an offline demo, the floor, or a guided first local task. Non-TTY
-use only prints and exits. Starting interactive Cupel requires typing `TRUST`;
-creating a task requires a command preview and typing `CREATE`. Nothing dispatches
-automatically. The demo uses temporary fixture state, not your local queue.
+offers actions for the selected checkout: Magnus in Tresor, generic Cupel planning
+elsewhere, an offline demo, the local task floor, or a guided first task. Outside
+Git it offers the demo; use `--repo DIR` to select a checkout. An invalid checkout
+never falls back to the current directory for the guided floor. Non-TTY use only
+prints and exits. The guide shows the checkout before `TRUST` or `CREATE`; verify
+it before confirming. Task creation shows the command first. **An existing watcher
+may dispatch newly created tasks immediately. Queue preview is not a dry run for
+running watchers; stop them first if needed.** The demo uses temporary fixture
+state, not your local queue.
 
 Use the executable's absolute path from anywhere, or create a symlink in a
 directory already on your PATH; no installation or global edits are required.
 It resolves its own files while inspecting your current directory. Use
 `cupel-tresor --repo DIR briefing` to select another checkout. `cargo run -- ARGS`
 is a development forwarder to the same entry point, preserving arguments/status.
+
+For this shell session only (replace the path with your Tresor checkout):
+
+```sh
+export PATH="/absolute/path/to/cupel-tresor:$PATH"
+cupel-tresor --repo /path/to/project briefing
+```
 
 For Magnus, install/configure the Cupel CLI separately and trust this Tresor
 checkout and your configured model/services. It starts a real interactive Cupel
